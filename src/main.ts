@@ -1,0 +1,797 @@
+import './style.css';
+import { MicPcmStreamer, Pcm24kPlayer } from './audio';
+import { GeminiLiveTranslator, translateTextMessage } from './gemini-live';
+import { BilingualPeerRoom, sanitizeRoomCode } from './room';
+import {
+  SUPPORTED_LANGUAGES,
+  type LiveTranslateModelId,
+  type PeerProfile,
+  type RoomConnectionState,
+  type RoomPacket,
+  type TranscriptEntry,
+  type UserSettings,
+} from './types';
+
+const STORAGE_KEY = 'live_translate_v4_settings';
+
+function generateRoomCode(): string {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  let out = '';
+  const values = crypto.getRandomValues(new Uint8Array(6));
+  for (const v of values) {
+    out += chars[v % chars.length];
+  }
+  return out;
+}
+
+function detectDefaultLang(): string {
+  const nav = (navigator.language || 'zh').toLowerCase();
+  const matched = SUPPORTED_LANGUAGES.find((item) => nav.startsWith(item.code));
+  return matched ? matched.code : 'zh';
+}
+
+function loadSettings(): UserSettings {
+  const defaultMyLang = detectDefaultLang();
+  const fallback: UserSettings = {
+    apiKey: '',
+    displayName: defaultMyLang === 'zh' ? '说话人 A' : 'Speaker A',
+    myLang: defaultMyLang,
+    soloTargetLang: defaultMyLang === 'en' ? 'zh' : 'en',
+    model: 'gemini-4-live-translate',
+    playTranslatedAudio: true,
+    monitorOwnTranslation: false,
+    echoTargetLanguage: false,
+  };
+
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<UserSettings>;
+    return {
+      ...fallback,
+      ...parsed,
+      model:
+        parsed.model === 'gemini-3.5-live-translate-preview'
+          ? 'gemini-3.5-live-translate-preview'
+          : 'gemini-4-live-translate',
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveSettings(settings: UserSettings): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function getLangName(code: string): string {
+  return SUPPORTED_LANGUAGES.find((l) => l.code === code)?.nativeName || code;
+}
+
+function formatTime(ts: number): string {
+  return new Date(ts).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+// Safari / pre-Chrome-134 fallback for <dialog closedby="any">
+function installDialogLightDismissFallback(dialog: HTMLDialogElement): void {
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    let pressedOutside = false;
+    const isOutside = (e: PointerEvent): boolean => {
+      const rect = dialog.getBoundingClientRect();
+      return (
+        e.clientX < rect.left ||
+        e.clientX > rect.right ||
+        e.clientY < rect.top ||
+        e.clientY > rect.bottom
+      );
+    };
+    dialog.addEventListener('pointerdown', (e) => {
+      if (e.target === dialog) {
+        pressedOutside = isOutside(e);
+      } else {
+        pressedOutside = false;
+      }
+    });
+    dialog.addEventListener('pointerup', (e) => {
+      if (pressedOutside && e.target === dialog && isOutside(e)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    });
+  }
+}
+
+// State
+let settings = loadSettings();
+let roomState: RoomConnectionState = 'idle';
+let roomRole: 'host' | 'guest' | null = null;
+let peerProfile: PeerProfile | null = null;
+let micActive = false;
+let relayModeActive = false;
+
+const transcripts = new Map<string, TranscriptEntry>();
+
+// DOM references
+const connectionSummaryEl = document.getElementById('connection-summary') as HTMLParagraphElement;
+const copyInviteBtn = document.getElementById('copy-invite-btn') as HTMLButtonElement;
+const exportTranscriptBtn = document.getElementById('export-transcript-btn') as HTMLButtonElement;
+const openSettingsBtn = document.getElementById('open-settings-btn') as HTMLButtonElement;
+
+const roomForm = document.getElementById('room-form') as HTMLFormElement;
+const roomCodeInput = document.getElementById('room-code-input') as HTMLInputElement;
+const randomRoomBtn = document.getElementById('random-room-btn') as HTMLButtonElement;
+const myLangSelect = document.getElementById('my-lang-select') as HTMLSelectElement;
+const targetLangSelect = document.getElementById('target-lang-select') as HTMLSelectElement;
+const targetLangLabel = document.getElementById('target-lang-label') as HTMLLabelElement;
+const targetLangHint = document.getElementById('target-lang-hint') as HTMLSpanElement;
+const joinRoomBtn = document.getElementById('join-room-btn') as HTMLButtonElement;
+const leaveRoomBtn = document.getElementById('leave-room-btn') as HTMLButtonElement;
+
+const engineStatusEl = document.getElementById('engine-status') as HTMLParagraphElement;
+const errorBannerEl = document.getElementById('error-banner') as HTMLDivElement;
+const transcriptListEl = document.getElementById('transcript-list') as HTMLDivElement;
+const emptyStateEl = document.getElementById('empty-state') as HTMLDivElement;
+
+const toggleMicBtn = document.getElementById('toggle-mic-btn') as HTMLButtonElement;
+const micBtnLabel = document.getElementById('mic-btn-label') as HTMLSpanElement;
+const micMeterFill = document.getElementById('mic-meter-fill') as HTMLSpanElement;
+const playPeerAudioToggle = document.getElementById('play-peer-audio-toggle') as HTMLInputElement;
+const monitorSelfToggle = document.getElementById('monitor-self-toggle') as HTMLInputElement;
+const clearTranscriptBtn = document.getElementById('clear-transcript-btn') as HTMLButtonElement;
+
+const chatForm = document.getElementById('chat-form') as HTMLFormElement;
+const chatInput = document.getElementById('chat-input') as HTMLInputElement;
+const sendChatBtn = document.getElementById('send-chat-btn') as HTMLButtonElement;
+
+const settingsDialog = document.getElementById('settings-dialog') as HTMLDialogElement;
+const settingsForm = document.getElementById('settings-form') as HTMLFormElement;
+const closeSettingsBtn = document.getElementById('close-settings-btn') as HTMLButtonElement;
+const apiKeyInput = document.getElementById('api-key-input') as HTMLInputElement;
+const toggleApiKeyBtn = document.getElementById('toggle-api-key-btn') as HTMLButtonElement;
+const displayNameInput = document.getElementById('display-name-input') as HTMLInputElement;
+const modelSelect = document.getElementById('model-select') as HTMLSelectElement;
+const echoTargetToggle = document.getElementById('echo-target-toggle') as HTMLInputElement;
+const clearKeyBtn = document.getElementById('clear-key-btn') as HTMLButtonElement;
+
+// Audio & Gemini instances
+const micStreamer = new MicPcmStreamer();
+const audioPlayer = new Pcm24kPlayer();
+audioPlayer.setMuted(!settings.playTranslatedAudio);
+
+function currentEffectiveTargetLang(): string {
+  if (peerProfile) {
+    return peerProfile.lang;
+  }
+  return settings.soloTargetLang;
+}
+
+function buildLocalProfile(): PeerProfile {
+  return {
+    name: settings.displayName,
+    lang: settings.myLang,
+    hasApiKey: Boolean(settings.apiKey.trim()),
+    micActive,
+  };
+}
+
+function showError(msg: string | null): void {
+  if (!msg) {
+    errorBannerEl.hidden = true;
+    errorBannerEl.textContent = '';
+    return;
+  }
+  errorBannerEl.textContent = msg;
+  errorBannerEl.hidden = false;
+}
+
+function upsertTranscriptDom(entry: TranscriptEntry): void {
+  transcripts.set(entry.id, entry);
+  emptyStateEl.hidden = transcripts.size > 0;
+
+  let itemEl = document.getElementById(`entry-${entry.id}`) as HTMLElement | null;
+  const shouldStickBottom =
+    transcriptListEl.scrollHeight - transcriptListEl.scrollTop - transcriptListEl.clientHeight < 96;
+
+  if (!itemEl) {
+    itemEl = document.createElement('article');
+    itemEl.id = `entry-${entry.id}`;
+    itemEl.className = 'turn-item';
+
+    const metaP = document.createElement('p');
+    metaP.className = 'turn-meta';
+    const transP = document.createElement('p');
+    transP.className = 'turn-translated';
+    const origP = document.createElement('p');
+    origP.className = 'turn-original';
+
+    itemEl.append(metaP, transP, origP);
+    transcriptListEl.appendChild(itemEl);
+  }
+
+  itemEl.dataset.speaker = entry.speaker;
+  itemEl.dataset.streaming = entry.isFinal ? 'false' : 'true';
+
+  const [metaP, transP, origP] = itemEl.children as unknown as [
+    HTMLParagraphElement,
+    HTMLParagraphElement,
+    HTMLParagraphElement,
+  ];
+
+  const who = entry.speaker === 'self' ? `${entry.speakerName}（我）` : entry.speakerName;
+  const langPair = `${getLangName(entry.sourceLang)} -> ${getLangName(entry.targetLang)}`;
+  const liveTag = entry.isFinal ? formatTime(entry.timestamp) : '同传进行中...';
+  metaP.textContent = `${who} · ${langPair} · ${liveTag}`;
+
+  const rawOrig = (entry.originalText + (entry.interimText ? ` ${entry.interimText}` : '')).trim();
+  const rawTrans = entry.translatedText.trim();
+
+  transP.textContent = rawTrans || (entry.isFinal ? rawOrig : '正在生成译文...');
+  origP.textContent = rawOrig ? `原文：${rawOrig}` : '正在识别语音...';
+
+  if (shouldStickBottom) {
+    transcriptListEl.scrollTop = transcriptListEl.scrollHeight;
+  }
+}
+
+// Local outbound Gemini Live Translator (translates my mic -> target language)
+const localTranslator = new GeminiLiveTranslator({
+  onTranscriptUpdate: (partial) => {
+    upsertTranscriptDom({ ...partial, speaker: 'self' });
+    room.send({ type: 'transcript-upsert', entry: partial });
+  },
+  onTranslatedAudio: (pcm24kBase64, turnId) => {
+    room.send({ type: 'translated-audio', pcm24kBase64, turnId });
+    // Play locally if user enabled self-monitoring OR if testing solo with no peer connected
+    const shouldPlayLocally = settings.monitorOwnTranslation || !room.isPeerConnected;
+    if (shouldPlayLocally && settings.playTranslatedAudio) {
+      audioPlayer.enqueuePcm24kBase64(pcm24kBase64);
+    }
+  },
+  onInterrupted: () => {
+    room.send({ type: 'audio-interrupted' });
+    if (settings.monitorOwnTranslation || !room.isPeerConnected) {
+      audioPlayer.interrupt();
+    }
+  },
+  onStatusChange: (status, detail) => {
+    if (status === 'connecting') {
+      engineStatusEl.textContent = `正在连接 ${settings.model}...`;
+    } else if (status === 'ready') {
+      engineStatusEl.textContent = `实时同传中 (${settings.model}) · ${getLangName(settings.myLang)} -> ${getLangName(currentEffectiveTargetLang())}`;
+    } else if (status === 'error') {
+      engineStatusEl.textContent = '同传引擎连接失败';
+      showError(detail || '请检查 API Key 是否有效以及网络连接状态。');
+      void stopMicrophone();
+    } else if (!micActive) {
+      engineStatusEl.textContent = detail || '待命 · 点击下方“开启同传麦克风”即可边说边译';
+    }
+  },
+});
+
+// Relay translator: when peer has NO API key, our API key translates peer's raw 16kHz mic stream!
+const peerRelayTranslator = new GeminiLiveTranslator({
+  onTranscriptUpdate: (partial) => {
+    upsertTranscriptDom({ ...partial, speaker: 'peer' });
+    // Mirror bilingual transcript back to peer's screen too
+    room.send({ type: 'transcript-upsert', entry: partial });
+  },
+  onTranslatedAudio: (pcm24kBase64) => {
+    if (settings.playTranslatedAudio) {
+      audioPlayer.enqueuePcm24kBase64(pcm24kBase64);
+    }
+  },
+  onInterrupted: () => {
+    audioPlayer.interrupt();
+  },
+  onStatusChange: (status, detail) => {
+    if (status === 'error' && detail) {
+      showError(`代译对方语音异常：${detail}`);
+    }
+  },
+});
+
+async function ensurePeerRelayTranslator(): Promise<void> {
+  if (!peerProfile || !settings.apiKey.trim()) return;
+  if (peerRelayTranslator.isConnected) return;
+
+  await peerRelayTranslator.connect({
+    apiKey: settings.apiKey,
+    model: settings.model,
+    speakerName: peerProfile.name,
+    sourceLang: peerProfile.lang,
+    targetLang: settings.myLang,
+    echoTargetLanguage: settings.echoTargetLanguage,
+  });
+}
+
+// PeerJS 1-on-1 Room
+const room = new BilingualPeerRoom(buildLocalProfile(), {
+  onStateChange: (state, role, detail) => {
+    roomState = state;
+    roomRole = role;
+    syncRoomUi(detail);
+  },
+  onPeerProfile: (profile) => {
+    const prevLang = peerProfile?.lang;
+    peerProfile = profile;
+
+    if (!profile) {
+      void peerRelayTranslator.disconnect();
+    } else if (prevLang && prevLang !== profile.lang && micActive && localTranslator.isConnected) {
+      // Peer switched their language mid-call -> seamlessly retarget our live translator
+      void restartLocalTranslatorTarget();
+    }
+
+    syncRoomUi();
+  },
+  onPacket: (packet: RoomPacket) => {
+    if (packet.type === 'transcript-upsert') {
+      // If we echoed a relay transcript back, peer receives it as 'self' if speakerName matches peer's own name
+      const isMyOwnRelayedSpeech =
+        relayModeActive && packet.entry.speakerName === settings.displayName;
+      upsertTranscriptDom({
+        ...packet.entry,
+        speaker: isMyOwnRelayedSpeech ? 'self' : 'peer',
+      });
+    } else if (packet.type === 'translated-audio') {
+      if (settings.playTranslatedAudio) {
+        audioPlayer.enqueuePcm24kBase64(packet.pcm24kBase64);
+      }
+    } else if (packet.type === 'audio-interrupted') {
+      audioPlayer.interrupt();
+    } else if (packet.type === 'raw-mic-pcm') {
+      if (settings.apiKey.trim()) {
+        void ensurePeerRelayTranslator().then(() => {
+          peerRelayTranslator.sendAudioChunk(packet.pcm16kBase64);
+        });
+      }
+    } else if (packet.type === 'raw-mic-end') {
+      peerRelayTranslator.sendAudioStreamEnd();
+    }
+  },
+});
+
+async function restartLocalTranslatorTarget(): Promise<void> {
+  if (!settings.apiKey.trim()) return;
+  await localTranslator.connect({
+    apiKey: settings.apiKey,
+    model: settings.model,
+    speakerName: settings.displayName,
+    sourceLang: settings.myLang,
+    targetLang: currentEffectiveTargetLang(),
+    echoTargetLanguage: settings.echoTargetLanguage,
+  });
+}
+
+function syncRoomUi(statusDetail?: string): void {
+  const inRoom = roomState !== 'idle' && roomState !== 'error';
+  joinRoomBtn.hidden = inRoom;
+  leaveRoomBtn.hidden = !inRoom;
+  copyInviteBtn.hidden = !inRoom;
+  roomCodeInput.readOnly = inRoom;
+  randomRoomBtn.disabled = inRoom;
+
+  if (peerProfile) {
+    targetLangSelect.value = peerProfile.lang;
+    targetLangSelect.disabled = true;
+    targetLangLabel.textContent = '对方语言（已自动同步）';
+    targetLangHint.textContent = `已连接：${peerProfile.name}（${peerProfile.hasApiKey ? '已配密钥' : '共享我方密钥'}）`;
+  } else {
+    targetLangSelect.value = settings.soloTargetLang;
+    targetLangSelect.disabled = false;
+    targetLangLabel.textContent = '目标翻译语言';
+    targetLangHint.textContent = '双人连上后将自动同步为对方语言';
+  }
+
+  if (roomState === 'connected' && peerProfile) {
+    const roleLabel = roomRole === 'host' ? '房主' : '访客';
+    connectionSummaryEl.textContent = `房间 ${room.currentRoomCode}（${roleLabel}） · 已连接 ${peerProfile.name} · ${getLangName(settings.myLang)} <-> ${getLangName(peerProfile.lang)}`;
+  } else if (roomState === 'waiting-peer') {
+    connectionSummaryEl.textContent = `房间 ${room.currentRoomCode} · 等待对方打开邀请链接加入...`;
+  } else if (roomState === 'connecting') {
+    connectionSummaryEl.textContent = statusDetail || '正在建立房间连接...';
+  } else if (roomState === 'error') {
+    connectionSummaryEl.textContent = statusDetail || '房间连接出错';
+  } else {
+    connectionSummaryEl.textContent = '单机同传预览模式 · 输入房间号即可双人直连';
+  }
+}
+
+async function startMicrophone(): Promise<void> {
+  showError(null);
+  audioPlayer.unlock();
+
+  const hasLocalKey = Boolean(settings.apiKey.trim());
+  const canRelayViaPeer = Boolean(!hasLocalKey && room.isPeerConnected && peerProfile?.hasApiKey);
+
+  if (!hasLocalKey && !canRelayViaPeer) {
+    openSettingsModal();
+    showError('请先填写你的免费 Gemini API Key（或等待已填写 API Key 的同伴进入房间）。');
+    return;
+  }
+
+  toggleMicBtn.disabled = true;
+
+  try {
+    relayModeActive = canRelayViaPeer;
+
+    if (!relayModeActive) {
+      await localTranslator.connect({
+        apiKey: settings.apiKey,
+        model: settings.model,
+        speakerName: settings.displayName,
+        sourceLang: settings.myLang,
+        targetLang: currentEffectiveTargetLang(),
+        echoTargetLanguage: settings.echoTargetLanguage,
+      });
+    } else {
+      engineStatusEl.textContent = `通过同伴密钥实时同传中 · ${getLangName(settings.myLang)} -> ${getLangName(currentEffectiveTargetLang())}`;
+    }
+
+    await micStreamer.start((pcm16kBase64, rms) => {
+      const level = Math.min(1, Math.max(0.04, rms * 6.5));
+      micMeterFill.style.transform = `scaleX(${level.toFixed(3)})`;
+
+      if (relayModeActive) {
+        room.send({ type: 'raw-mic-pcm', pcm16kBase64 });
+      } else {
+        localTranslator.sendAudioChunk(pcm16kBase64);
+      }
+    });
+
+    micActive = true;
+    toggleMicBtn.setAttribute('aria-pressed', 'true');
+    micBtnLabel.textContent = '停止同传麦克风';
+    room.updateLocalProfile(buildLocalProfile());
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    showError(`无法启动麦克风或同传会话：${message}`);
+    await stopMicrophone();
+  } finally {
+    toggleMicBtn.disabled = false;
+  }
+}
+
+async function stopMicrophone(): Promise<void> {
+  micActive = false;
+  micMeterFill.style.transform = 'scaleX(0.04)';
+  toggleMicBtn.setAttribute('aria-pressed', 'false');
+  micBtnLabel.textContent = '开启同传麦克风';
+
+  await micStreamer.stop();
+
+  if (relayModeActive) {
+    room.send({ type: 'raw-mic-end' });
+    relayModeActive = false;
+  } else {
+    localTranslator.sendAudioStreamEnd();
+    await localTranslator.disconnect();
+  }
+
+  engineStatusEl.textContent = '待命 · 点击下方“开启同传麦克风”即可边说边译';
+  room.updateLocalProfile(buildLocalProfile());
+}
+
+function openSettingsModal(): void {
+  apiKeyInput.value = settings.apiKey;
+  displayNameInput.value = settings.displayName;
+  modelSelect.value = settings.model;
+  echoTargetToggle.checked = settings.echoTargetLanguage;
+  if (!settingsDialog.open) {
+    settingsDialog.showModal();
+  }
+}
+
+function populateLanguageSelects(): void {
+  for (const selectEl of [myLangSelect, targetLangSelect]) {
+    selectEl.innerHTML = '';
+    for (const lang of SUPPORTED_LANGUAGES) {
+      const opt = document.createElement('option');
+      opt.value = lang.code;
+      opt.textContent = lang.label;
+      selectEl.appendChild(opt);
+    }
+  }
+  myLangSelect.value = settings.myLang;
+  targetLangSelect.value = settings.soloTargetLang;
+}
+
+// Initialize UI & Event Listeners
+function init(): void {
+  populateLanguageSelects();
+  installDialogLightDismissFallback(settingsDialog);
+
+  playPeerAudioToggle.checked = settings.playTranslatedAudio;
+  monitorSelfToggle.checked = settings.monitorOwnTranslation;
+
+  // Check URL hash for #room=xxxx
+  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  const urlRoom = sanitizeRoomCode(hashParams.get('room') || '');
+  roomCodeInput.value = urlRoom || generateRoomCode();
+
+  syncRoomUi();
+
+  // Room Code validation per modern-web-guidance forms timing matrix
+  roomCodeInput.addEventListener('input', () => {
+    roomCodeInput.setCustomValidity('');
+    roomCodeInput.removeAttribute('aria-invalid');
+  });
+
+  roomCodeInput.addEventListener('blur', () => {
+    const clean = sanitizeRoomCode(roomCodeInput.value);
+    if (roomCodeInput.value && clean.length < 2) {
+      roomCodeInput.setCustomValidity('房间号需为 2 至 24 位字母或数字。');
+      roomCodeInput.setAttribute('aria-invalid', 'true');
+    }
+  });
+
+  randomRoomBtn.addEventListener('click', () => {
+    roomCodeInput.value = generateRoomCode();
+    roomCodeInput.setCustomValidity('');
+    roomCodeInput.removeAttribute('aria-invalid');
+  });
+
+  roomForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const clean = sanitizeRoomCode(roomCodeInput.value);
+    if (clean.length < 2) {
+      roomCodeInput.setCustomValidity('请输入 2 至 24 位字母或数字房间号。');
+      roomCodeInput.setAttribute('aria-invalid', 'true');
+      roomCodeInput.reportValidity();
+      roomCodeInput.focus();
+      return;
+    }
+    roomCodeInput.value = clean;
+    window.history.replaceState(null, '', `#room=${clean}`);
+    showError(null);
+    room.join(clean);
+  });
+
+  leaveRoomBtn.addEventListener('click', () => {
+    room.leave(true);
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    syncRoomUi();
+  });
+
+  copyInviteBtn.addEventListener('click', async () => {
+    if (!room.currentRoomCode) return;
+    const inviteUrl = `${window.location.origin}${window.location.pathname}#room=${room.currentRoomCode}`;
+    try {
+      await navigator.clipboard.writeText(inviteUrl);
+      const original = copyInviteBtn.textContent;
+      copyInviteBtn.textContent = '邀请链接已复制';
+      window.setTimeout(() => {
+        copyInviteBtn.textContent = original;
+      }, 2000);
+    } catch {
+      showError(`请手动复制此链接发给同伴：${inviteUrl}`);
+    }
+  });
+
+  myLangSelect.addEventListener('change', () => {
+    settings.myLang = myLangSelect.value;
+    if (!peerProfile && settings.soloTargetLang === settings.myLang) {
+      settings.soloTargetLang = settings.myLang === 'en' ? 'zh' : 'en';
+      targetLangSelect.value = settings.soloTargetLang;
+    }
+    saveSettings(settings);
+    localTranslator.updateSpeakerMeta(settings.displayName, settings.myLang);
+    room.updateLocalProfile(buildLocalProfile());
+    syncRoomUi();
+    if (micActive && !relayModeActive) {
+      void restartLocalTranslatorTarget();
+    }
+  });
+
+  targetLangSelect.addEventListener('change', () => {
+    if (peerProfile) return;
+    settings.soloTargetLang = targetLangSelect.value;
+    saveSettings(settings);
+    if (micActive && !relayModeActive) {
+      void restartLocalTranslatorTarget();
+    }
+  });
+
+  toggleMicBtn.addEventListener('click', () => {
+    if (micActive) {
+      void stopMicrophone();
+    } else {
+      void startMicrophone();
+    }
+  });
+
+  playPeerAudioToggle.addEventListener('change', () => {
+    settings.playTranslatedAudio = playPeerAudioToggle.checked;
+    audioPlayer.setMuted(!settings.playTranslatedAudio);
+    saveSettings(settings);
+  });
+
+  monitorSelfToggle.addEventListener('change', () => {
+    settings.monitorOwnTranslation = monitorSelfToggle.checked;
+    saveSettings(settings);
+  });
+
+  clearTranscriptBtn.addEventListener('click', () => {
+    transcripts.clear();
+    for (const child of Array.from(transcriptListEl.children)) {
+      if (child !== emptyStateEl) {
+        child.remove();
+      }
+    }
+    emptyStateEl.hidden = false;
+  });
+
+  exportTranscriptBtn.addEventListener('click', () => {
+    if (transcripts.size === 0) {
+      showError('当前暂无可导出的双语字幕记录。');
+      return;
+    }
+    const lines: string[] = [
+      `# Live Translate 1v1 双语同传记录`,
+      ``,
+      `- 导出时间：${new Date().toLocaleString()}`,
+      room.currentRoomCode ? `- 房间号：${room.currentRoomCode}` : `- 模式：本地预览`,
+      ``,
+    ];
+    for (const entry of transcripts.values()) {
+      lines.push(
+        `### ${entry.speakerName} (${getLangName(entry.sourceLang)} -> ${getLangName(entry.targetLang)}) [${formatTime(entry.timestamp)}]`,
+        `- **译文**：${entry.translatedText || '(无)'}`,
+        `- **原文**：${entry.originalText || '(无)'}`,
+        ``,
+      );
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `live-translate-${Date.now()}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  // IME-safe Enter handling & text translation via Gemini 4 Hydrogen
+  chatInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.isComposing) {
+      e.stopPropagation();
+    }
+  });
+
+  chatForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = chatInput.value.trim();
+    if (!text) return;
+
+    const targetLang = currentEffectiveTargetLang();
+    const entryId = `txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    chatInput.value = '';
+    sendChatBtn.disabled = true;
+
+    const baseEntry: Omit<TranscriptEntry, 'speaker'> = {
+      id: entryId,
+      speakerName: settings.displayName,
+      sourceLang: settings.myLang,
+      targetLang,
+      originalText: text,
+      translatedText: settings.apiKey.trim() ? '翻译中...' : text,
+      isFinal: false,
+      timestamp: Date.now(),
+      mode: 'text',
+    };
+
+    upsertTranscriptDom({ ...baseEntry, speaker: 'self' });
+    room.send({ type: 'transcript-upsert', entry: baseEntry });
+
+    try {
+      let translated = text;
+      if (settings.apiKey.trim()) {
+        translated = await translateTextMessage({
+          apiKey: settings.apiKey,
+          text,
+          sourceLang: settings.myLang,
+          targetLang,
+        });
+      }
+      const finalEntry: Omit<TranscriptEntry, 'speaker'> = {
+        ...baseEntry,
+        translatedText: translated,
+        isFinal: true,
+      };
+      upsertTranscriptDom({ ...finalEntry, speaker: 'self' });
+      room.send({ type: 'transcript-upsert', entry: finalEntry });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showError(`文字翻译失败：${msg}`);
+      const fallbackEntry: Omit<TranscriptEntry, 'speaker'> = {
+        ...baseEntry,
+        translatedText: text,
+        isFinal: true,
+      };
+      upsertTranscriptDom({ ...fallbackEntry, speaker: 'self' });
+      room.send({ type: 'transcript-upsert', entry: fallbackEntry });
+    } finally {
+      sendChatBtn.disabled = false;
+      chatInput.focus();
+    }
+  });
+
+  // Settings Modal controls
+  openSettingsBtn.addEventListener('click', () => {
+    openSettingsModal();
+  });
+
+  closeSettingsBtn.addEventListener('click', () => {
+    settingsDialog.close();
+  });
+
+  toggleApiKeyBtn.addEventListener('click', () => {
+    const showing = apiKeyInput.type === 'text';
+    apiKeyInput.type = showing ? 'password' : 'text';
+    toggleApiKeyBtn.setAttribute('aria-pressed', showing ? 'false' : 'true');
+    toggleApiKeyBtn.textContent = showing ? '显示密钥' : '隐藏密钥';
+  });
+
+  clearKeyBtn.addEventListener('click', () => {
+    apiKeyInput.value = '';
+    settings.apiKey = '';
+    saveSettings(settings);
+    room.updateLocalProfile(buildLocalProfile());
+  });
+
+  settingsForm.addEventListener('submit', (e) => {
+    const displayName = displayNameInput.value.trim();
+    if (!displayName) {
+      e.preventDefault();
+      displayNameInput.setCustomValidity('请填写你的显示昵称。');
+      displayNameInput.setAttribute('aria-invalid', 'true');
+      displayNameInput.reportValidity();
+      displayNameInput.focus();
+      return;
+    }
+
+    settings.apiKey = apiKeyInput.value.trim();
+    settings.displayName = displayName;
+    settings.model = modelSelect.value as LiveTranslateModelId;
+    settings.echoTargetLanguage = echoTargetToggle.checked;
+    saveSettings(settings);
+    showError(null);
+
+    localTranslator.updateSpeakerMeta(settings.displayName, settings.myLang);
+    room.updateLocalProfile(buildLocalProfile());
+
+    if (micActive && !relayModeActive && settings.apiKey) {
+      void restartLocalTranslatorTarget();
+    }
+  });
+
+  displayNameInput.addEventListener('input', () => {
+    displayNameInput.setCustomValidity('');
+    displayNameInput.removeAttribute('aria-invalid');
+  });
+
+  // Always reset dialog.returnValue on close per modern-web-guidance
+  settingsDialog.addEventListener('close', () => {
+    settingsDialog.returnValue = '';
+    apiKeyInput.type = 'password';
+    toggleApiKeyBtn.setAttribute('aria-pressed', 'false');
+    toggleApiKeyBtn.textContent = '显示密钥';
+  });
+
+  // Auto-join room if invite link contains #room=xxxx
+  if (urlRoom.length >= 2) {
+    room.join(urlRoom);
+  } else if (!settings.apiKey.trim()) {
+    // First visit without invite link: open settings modal gently so user knows where to paste API Key
+    openSettingsModal();
+  }
+}
+
+init();

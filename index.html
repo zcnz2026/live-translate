@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Live Translate 1v1 | 双语同声传译房间</title>
+    <meta
+      name="description"
+      content="基于 Gemini 4 Live Translate 的免费 1 对 1 实时同声传译与双语字幕房间，支持自填 API Key 与端到端直连。"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="masthead">
+        <div class="masthead-brand">
+          <span class="brand-wordmark">Live Translate 1v1</span>
+          <p id="connection-summary" class="status-line" role="status" aria-live="polite">
+            单机同传预览模式 · 输入房间号即可双人直连
+          </p>
+        </div>
+
+        <nav class="masthead-actions" aria-label="房间快捷操作">
+          <button type="button" id="copy-invite-btn" class="btn-secondary" hidden>
+            复制邀请链接
+          </button>
+          <button type="button" id="export-transcript-btn" class="btn-secondary">
+            导出记录
+          </button>
+          <button type="button" id="open-settings-btn" class="btn-secondary">
+            API Key 与设置
+          </button>
+        </nav>
+      </header>
+
+      <section class="control-strip" aria-labelledby="room-setup-heading">
+        <h1 id="room-setup-heading" class="visually-hidden">双语 1 对 1 同声传译工作台</h1>
+
+        <form id="room-form" class="room-bar" action="#" method="POST" aria-labelledby="room-setup-heading" novalidate>
+          <div class="field-inline">
+            <label for="room-code-input">1v1 房间号</label>
+            <div class="room-input-group">
+              <input
+                type="text"
+                id="room-code-input"
+                name="roomCode"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                enterkeyhint="go"
+                maxlength="24"
+                pattern="[A-Za-z0-9\-]{2,24}"
+                aria-describedby="room-hint"
+                required
+              />
+              <button type="button" id="random-room-btn" class="btn-ghost">
+                随机号
+              </button>
+            </div>
+            <span id="room-hint" class="field-hint">2 至 24 位字母或数字，双方输入相同号码自动配对</span>
+          </div>
+
+          <div class="field-inline">
+            <label for="my-lang-select">我的语言</label>
+            <select id="my-lang-select" name="myLang"></select>
+            <span class="field-hint">我说话与收听译文的母语</span>
+          </div>
+
+          <div class="field-inline" id="target-lang-group">
+            <label for="target-lang-select" id="target-lang-label">目标翻译语言</label>
+            <select id="target-lang-select" name="targetLang"></select>
+            <span id="target-lang-hint" class="field-hint">双人连上后将自动同步为对方语言</span>
+          </div>
+
+          <div class="room-submit-cell">
+            <button type="submit" id="join-room-btn" class="btn-primary">
+              进入房间
+            </button>
+            <button type="button" id="leave-room-btn" class="btn-secondary" hidden>
+              离开房间
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <main class="transcript-stage" aria-labelledby="stage-heading">
+        <div class="stage-header">
+          <h2 id="stage-heading">实时双语同传字幕</h2>
+          <p id="engine-status" class="engine-status" role="status" aria-live="polite">
+            待命 · 点击下方“开启同传麦克风”即可边说边译
+          </p>
+        </div>
+
+        <div id="error-banner" class="error-banner" role="alert" hidden></div>
+
+        <div id="transcript-list" class="transcript-list" aria-live="polite" aria-relevant="additions text">
+          <div id="empty-state" class="empty-state">
+            <h2>准备开始双语对话</h2>
+            <p>
+              1. 点击右上角“API Key 与设置”填入你的 Google AI Studio 免费 API Key（双人进房时，只需其中一方填写也可双向同传）。
+            </p>
+            <p>
+              2. 输入房间号点击“进入房间”并复制邀请链接发给对方，或直接点击下方“开启同传麦克风”在本地试听同声传译。
+            </p>
+            <p>
+              3. 建议佩戴耳机通话，避免扬声器声音被麦克风二次拾取。
+            </p>
+          </div>
+        </div>
+      </main>
+
+      <footer class="interpreter-dock">
+        <div class="voice-controls-row">
+          <button type="button" id="toggle-mic-btn" class="btn-mic" aria-pressed="false">
+            <span id="mic-btn-label">开启同传麦克风</span>
+            <span class="mic-meter" aria-hidden="true">
+              <span id="mic-meter-fill" class="mic-meter-fill"></span>
+            </span>
+          </button>
+
+          <div class="audio-toggles">
+            <div class="check-inline">
+              <input type="checkbox" id="play-peer-audio-toggle" name="playTranslatedAudio" checked />
+              <label for="play-peer-audio-toggle">播放同传语音</label>
+            </div>
+
+            <div class="check-inline">
+              <input type="checkbox" id="monitor-self-toggle" name="monitorOwnTranslation" />
+              <label for="monitor-self-toggle">本地试听我的译音</label>
+            </div>
+
+            <button type="button" id="clear-transcript-btn" class="btn-ghost">
+              清空字幕
+            </button>
+          </div>
+        </div>
+
+        <form id="chat-form" class="chat-bar" action="#" method="POST" aria-label="发送文字翻译消息">
+          <label for="chat-input" class="visually-hidden">输入文字消息并自动翻译</label>
+          <input
+            type="text"
+            id="chat-input"
+            name="chatMessage"
+            placeholder="不方便说话时，可直接输入文字按 Enter 自动翻译发送..."
+            enterkeyhint="send"
+            autocomplete="off"
+          />
+          <button type="submit" id="send-chat-btn" class="btn-secondary">
+            翻译并发送
+          </button>
+        </form>
+      </footer>
+    </div>
+
+    <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-title">
+      <form id="settings-form" method="dialog" class="dialog-body" novalidate>
+        <div class="dialog-header">
+          <h1 id="settings-title">API Key 与同传设置</h1>
+          <button type="button" id="close-settings-btn" class="btn-ghost" aria-label="关闭设置窗口">
+            关闭
+          </button>
+        </div>
+
+        <p class="dialog-intro">
+          密钥仅保存在你当前浏览器的本地存储（localStorage）中，由浏览器直连 Google Gemini Live API，不经过任何第三方服务器。
+        </p>
+
+        <div class="form-field">
+          <label for="api-key-input">Gemini API Key（Google AI Studio 免费申请）</label>
+          <div class="password-row">
+            <input
+              type="password"
+              id="api-key-input"
+              name="apiKey"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="AIzaSy..."
+              aria-describedby="api-key-help toggle-key-warning"
+            />
+            <button
+              type="button"
+              id="toggle-api-key-btn"
+              class="btn-secondary"
+              aria-pressed="false"
+              aria-describedby="toggle-key-warning"
+            >
+              显示密钥
+            </button>
+          </div>
+          <span id="toggle-key-warning" class="visually-hidden">
+            注意：开启后将在屏幕上明文显示你的 API Key。
+          </span>
+          <span id="api-key-help" class="field-hint">
+            前往
+            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
+              aistudio.google.com/apikey
+            </a>
+            获取免费密钥；若对方已填密钥，你也可以留空直接进房通话。
+          </span>
+        </div>
+
+        <div class="form-field">
+          <label for="display-name-input">我的昵称</label>
+          <input
+            type="text"
+            id="display-name-input"
+            name="displayName"
+            autocomplete="nickname"
+            maxlength="24"
+            required
+          />
+        </div>
+
+        <div class="form-field">
+          <label for="model-select">实时同传模型</label>
+          <select id="model-select" name="model">
+            <option value="gemini-4-live-translate">gemini-4-live-translate（最新推荐，低延迟同传）</option>
+            <option value="gemini-3.5-live-translate-preview">gemini-3.5-live-translate-preview（兼容备用）</option>
+          </select>
+        </div>
+
+        <fieldset class="form-fieldset">
+          <legend>高级语音选项</legend>
+          <div class="check-inline">
+            <input type="checkbox" id="echo-target-toggle" name="echoTargetLanguage" />
+            <label for="echo-target-toggle">当我直接说出目标语言时，仍然复读输出语音</label>
+          </div>
+        </fieldset>
+
+        <div class="dialog-actions">
+          <button type="button" id="clear-key-btn" class="btn-ghost">
+            清除本地密钥
+          </button>
+          <button type="submit" value="save" class="btn-primary" autofocus>
+            保存设置
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>
