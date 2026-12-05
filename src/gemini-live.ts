@@ -63,6 +63,7 @@ export class GeminiLiveTranslator {
 
   async connect(params: ConnectParams, isResume = false): Promise<void> {
     const gen = ++this.connectGen;
+    if (!isResume) this.flushTurn();
     this.closeSocket();
     if (!isResume) { this.resumptionHandle = null; this.reconnectAttempts = 0; this.pendingSpeech = []; }
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
@@ -75,6 +76,15 @@ export class GeminiLiveTranslator {
     this.cb.onStatusChange(isResume ? 'reconnecting' : 'connecting');
 
     try {
+      let resolvedSock: LiveSessionLike | null = null;
+      let flushed = false;
+      const tryWarmFlush = () => {
+        if (flushed || !resolvedSock || !this.setupComplete || gen !== this.connectGen || this.isClosing) return;
+        flushed = true;
+        for (let i = 0; i < 2; i++) resolvedSock.sendRealtimeInput({ audio: { data: makeComfortSilenceBase64(), mimeType: 'audio/pcm;rate=16000' } });
+        for (const data of this.pendingSpeech.splice(0)) resolvedSock.sendRealtimeInput({ audio: { data, mimeType: 'audio/pcm;rate=16000' } });
+      };
+
       const sock = await this.connectFn(params, this.resumptionHandle, {
         onMessage: (msg) => {
           if (gen !== this.connectGen || this.isClosing) return;
@@ -82,8 +92,7 @@ export class GeminiLiveTranslator {
             this.setupComplete = true;
             this.reconnectAttempts = 0;
             this.cb.onStatusChange('ready');
-            for (let i = 0; i < 2; i++) sock.sendRealtimeInput({ audio: { data: makeComfortSilenceBase64(), mimeType: 'audio/pcm;rate=16000' } });
-            for (const data of this.pendingSpeech.splice(0)) sock.sendRealtimeInput({ audio: { data, mimeType: 'audio/pcm;rate=16000' } });
+            tryWarmFlush();
             return;
           }
           if (msg.sessionResumptionUpdate?.resumable && msg.sessionResumptionUpdate.newHandle) {
@@ -114,7 +123,8 @@ export class GeminiLiveTranslator {
       });
 
       if (gen !== this.connectGen || this.isClosing) { try { sock.close(); } catch { /* noop */ } return; }
-      this.session = sock;
+      resolvedSock = this.session = sock;
+      tryWarmFlush();
     } catch (err) {
       if (gen !== this.connectGen) return;
       const m = err instanceof Error ? err.message : String(err);
@@ -245,7 +255,8 @@ export async function translateTextMessage(p: { apiKey: string; text: string; so
   if (p.sourceLang === p.targetLang) return p.text;
   const ai = new GoogleGenAI({ apiKey: p.apiKey.trim(), vertexai: false });
   const res = await ai.interactions.create({
-    model: 'gemini-4-hydrogen',
+    model: 'gemini-3.5-flash-lite',
+    store: false,
     system_instruction: `Translate the user's message from "${p.sourceLang}" into "${p.targetLang}". Output ONLY the translated text.`,
     input: p.text,
   });

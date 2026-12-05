@@ -446,7 +446,7 @@ function init(): void {
   });
   $('clear-key-btn').addEventListener('click', () => {
     keyIn.value = settings.apiKey = '';
-    saveSettings(); room.updateLocalProfile(localProfile()); void reconcileMicMode();
+    saveSettings(); room.updateLocalProfile(localProfile()); syncUi(); void reconcileMicMode();
   });
 
   const nameIn = $<HTMLInputElement>('display-name-input');
@@ -461,6 +461,7 @@ function init(): void {
     saveSettings(); showError(null);
     localTranslator.updateSpeakerMeta(settings.displayName, settings.myLang);
     room.updateLocalProfile(localProfile());
+    syncUi();
     void reconcileMicMode();
     if (micActive && !relayModeActive && settings.apiKey) void connectLocal();
     if (peerProfile && !peerProfile.hasApiKey && settings.apiKey && peerProfile.micActive) void ensurePeerRelay(true);

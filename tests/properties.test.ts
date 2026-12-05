@@ -236,7 +236,8 @@ describe('Property Suite: Every Historical Bug & Formal Invariant', () => {
     await fc.assert(
       fc.asyncProperty(
         fc.array(fc.integer({ min: 1, max: 25 }), { minLength: 2, maxLength: 8 }),
-        async (delays) => {
+        fc.boolean(),
+        async (delays, emitSetupInsideConnect) => {
           type Handlers = Parameters<ConstructorParameters<typeof GeminiLiveTranslator>[1]>[2];
           const liveSockets = new Set<Handlers>();
           const receivedHandles: Array<string | null> = [];
@@ -251,6 +252,10 @@ describe('Property Suite: Every Historical Bug & Formal Invariant', () => {
             receivedHandles.push(handle);
             await new Promise((r) => setTimeout(r, d));
             liveSockets.add(handlers);
+            if (emitSetupInsideConnect) {
+              // Real @google/genai SDK fires setupComplete BEFORE connect() resolves!
+              handlers.onMessage({ setupComplete: {} } as never);
+            }
             return {
               sendRealtimeInput: (inp) => {
                 if (inp.audio?.data) sentPayloads.push(inp.audio.data);
@@ -285,10 +290,12 @@ describe('Property Suite: Every Historical Bug & Formal Invariant', () => {
           assert.equal(liveSockets.size, 1, 'Must hold at most 1 open socket after concurrent connects');
           const winner = [...liveSockets][0];
 
-          // Buffer speech before setupComplete, then emit setupComplete + resumption handle + goAway
-          tr.sendAudioChunk('SPEECH_BEFORE_SETUP', true);
-          winner.onMessage({ setupComplete: {} } as never);
-          assert.equal(sentPayloads.at(-1), 'SPEECH_BEFORE_SETUP');
+          // Buffer speech before setupComplete (or send immediately if already setupComplete), then test resumption + goAway
+          tr.sendAudioChunk('SPEECH_PAYLOAD', true);
+          if (!emitSetupInsideConnect) {
+            winner.onMessage({ setupComplete: {} } as never);
+          }
+          assert.equal(sentPayloads.at(-1), 'SPEECH_PAYLOAD');
 
           winner.onMessage({
             sessionResumptionUpdate: { resumable: true, newHandle: 'resume-tok-42' },
