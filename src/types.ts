@@ -146,6 +146,10 @@ export type RoomPacket =
       type: 'raw-mic-end';
     }
   | {
+      type: 'relay-text-request';
+      entry: Omit<TranscriptEntry, 'speaker'>;
+    }
+  | {
       type: 'ping';
       ts: number;
     };

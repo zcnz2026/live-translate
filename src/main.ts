@@ -1,5 +1,5 @@
 import './style.css';
-import { MicPcmStreamer, Pcm24kPlayer } from './audio';
+import { MicPcmStreamer, Pcm24kPlayer, makeComfortSilenceBase64 } from './audio';
 import { GeminiLiveTranslator, translateTextMessage } from './gemini-live';
 import { BilingualPeerRoom, sanitizeRoomCode } from './room';
 import {
@@ -157,6 +157,9 @@ let roomRole: 'host' | 'guest' | null = null;
 let peerProfile: PeerProfile | null = null;
 let micActive = false;
 let relayModeActive = false;
+let peerRelayConnectPromise: Promise<void> | null = null;
+let peerRelayClockTimer: number | null = null;
+let lastPeerMicPacketTs = 0;
 const processedReverseTurns = new Set<string>();
 
 const transcripts = new Map<string, TranscriptEntry>();
@@ -452,18 +455,65 @@ const peerRelayTranslator = new GeminiLiveTranslator({
   },
 });
 
-async function ensurePeerRelayTranslator(): Promise<void> {
-  if (!peerProfile || !settings.apiKey.trim()) return;
-  if (peerRelayTranslator.isConnected) return;
+function startPeerRelayClock(): void {
+  if (peerRelayClockTimer !== null) return;
+  lastPeerMicPacketTs = Date.now();
+  peerRelayClockTimer = window.setInterval(() => {
+    if (!peerRelayTranslator.isConnected) return;
+    // When key-less peer pauses speaking, feed local comfort silence so Gemini flushes
+    // trailing words promptly and never hits the 60s no-packet idle timeout.
+    if (Date.now() - lastPeerMicPacketTs > 140) {
+      peerRelayTranslator.sendAudioChunk(makeComfortSilenceBase64(), false);
+    }
+  }, 100);
+}
 
-  await peerRelayTranslator.connect({
-    apiKey: settings.apiKey,
-    model: settings.model,
-    speakerName: peerProfile.name,
-    sourceLang: peerProfile.lang,
-    targetLang: settings.myLang,
-    echoTargetLanguage: settings.echoTargetLanguage,
-  });
+function stopPeerRelayClock(): void {
+  if (peerRelayClockTimer !== null) {
+    window.clearInterval(peerRelayClockTimer);
+    peerRelayClockTimer = null;
+  }
+}
+
+async function disconnectPeerRelay(): Promise<void> {
+  stopPeerRelayClock();
+  peerRelayConnectPromise = null;
+  await peerRelayTranslator.disconnect();
+}
+
+function ensurePeerRelayTranslator(forceReconnect = false): Promise<void> {
+  if (!peerProfile || !settings.apiKey.trim()) {
+    return Promise.resolve();
+  }
+  if (!forceReconnect && peerRelayTranslator.isConnected) {
+    startPeerRelayClock();
+    return Promise.resolve();
+  }
+  if (!forceReconnect && peerRelayConnectPromise) {
+    return peerRelayConnectPromise;
+  }
+
+  const targetPeer = peerProfile;
+  const p = peerRelayTranslator
+    .connect({
+      apiKey: settings.apiKey,
+      model: settings.model,
+      speakerName: targetPeer.name,
+      sourceLang: targetPeer.lang,
+      targetLang: settings.myLang,
+      echoTargetLanguage: settings.echoTargetLanguage,
+    })
+    .then(() => {
+      startPeerRelayClock();
+    })
+    .finally(() => {
+      if (peerRelayConnectPromise === p) {
+        peerRelayConnectPromise = null;
+      }
+    });
+
+  peerRelayConnectPromise = p;
+  return p;
 }
 
 // PeerJS 1-on-1 Room
@@ -478,30 +528,77 @@ const room = new BilingualPeerRoom(buildLocalProfile(), {
     peerProfile = profile;
 
     if (!profile) {
-      void peerRelayTranslator.disconnect();
-    } else if (prevLang && prevLang !== profile.lang && micActive && !relayModeActive) {
-      void restartLocalTranslatorTarget();
+      void disconnectPeerRelay();
+    } else {
+      if (prevLang && prevLang !== profile.lang) {
+        if (micActive && !relayModeActive) {
+          void restartLocalTranslatorTarget();
+        }
+        if (peerRelayTranslator.isConnected || peerRelayConnectPromise) {
+          void ensurePeerRelayTranslator(true);
+        }
+      }
+      // Proactively pre-warm relay connection as soon as key-less peer turns on mic (or joins without key)
+      if (!profile.hasApiKey && settings.apiKey.trim() && profile.micActive) {
+        void ensurePeerRelayTranslator();
+      }
+      // Clear any previous "need API key" banner if peer just supplied an API key
+      if (profile.hasApiKey && !settings.apiKey.trim()) {
+        showError(null);
+      }
     }
 
     syncRoomUi();
   },
   onPacket: (packet: RoomPacket) => {
     if (packet.type === 'transcript-upsert') {
-      const isMyOwnRelayedSpeech =
-        relayModeActive && packet.entry.speakerName === settings.displayName;
+      const existing = transcripts.get(packet.entry.id);
+      const isMyOwnSpeech =
+        existing?.speaker === 'self' ||
+        (relayModeActive && packet.entry.speakerName === settings.displayName);
       upsertTranscriptDom({
         ...packet.entry,
-        speaker: isMyOwnRelayedSpeech ? 'self' : 'peer',
+        speaker: isMyOwnSpeech ? 'self' : 'peer',
       });
+    } else if (packet.type === 'relay-text-request') {
+      upsertTranscriptDom({ ...packet.entry, speaker: 'peer' });
+      if (settings.apiKey.trim()) {
+        void translateTextMessage({
+          apiKey: settings.apiKey,
+          text: packet.entry.originalText,
+          sourceLang: packet.entry.sourceLang,
+          targetLang: settings.myLang,
+        })
+          .then((translated) => {
+            const finalEntry: Omit<TranscriptEntry, 'speaker'> = {
+              ...packet.entry,
+              targetLang: settings.myLang,
+              translatedText: translated,
+              isFinal: true,
+            };
+            upsertTranscriptDom({ ...finalEntry, speaker: 'peer' });
+            room.send({ type: 'transcript-upsert', entry: finalEntry });
+          })
+          .catch(() => {
+            const fallbackEntry: Omit<TranscriptEntry, 'speaker'> = {
+              ...packet.entry,
+              translatedText: packet.entry.originalText,
+              isFinal: true,
+            };
+            upsertTranscriptDom({ ...fallbackEntry, speaker: 'peer' });
+            room.send({ type: 'transcript-upsert', entry: fallbackEntry });
+          });
+      }
     } else if (packet.type === 'translated-audio') {
       playAudioChunkWithEchoGuard(packet.pcm24kBase64);
     } else if (packet.type === 'audio-interrupted') {
       audioPlayer.interrupt();
     } else if (packet.type === 'raw-mic-pcm') {
       if (settings.apiKey.trim()) {
-        void ensurePeerRelayTranslator().then(() => {
-          peerRelayTranslator.sendAudioChunk(packet.pcm16kBase64, true);
-        });
+        lastPeerMicPacketTs = Date.now();
+        // Buffer frame immediately even while handshake is in flight; single-flight guard prevents reconnect loops
+        peerRelayTranslator.sendAudioChunk(packet.pcm16kBase64, true);
+        void ensurePeerRelayTranslator();
       }
     } else if (packet.type === 'raw-mic-end') {
       peerRelayTranslator.sendAudioStreamEnd();
@@ -534,7 +631,15 @@ function syncRoomUi(statusDetail?: string): void {
     targetLangSelect.disabled = true;
     swapLangBtn.hidden = true;
     targetLangLabel.textContent = '对方语言（已自动同步）';
-    targetLangHint.textContent = `已连接：${peerProfile.name}（${peerProfile.hasApiKey ? '已配密钥' : '共享我方密钥'}）`;
+    if (settings.apiKey.trim() && !peerProfile.hasApiKey) {
+      targetLangHint.textContent = `已连接：${peerProfile.name}（由我方 API Key 提供双向同传，对方免填）`;
+    } else if (!settings.apiKey.trim() && peerProfile.hasApiKey) {
+      targetLangHint.textContent = `已连接：${peerProfile.name}（同伴已提供 API Key，你可直接语音/打字同传）`;
+    } else if (settings.apiKey.trim() && peerProfile.hasApiKey) {
+      targetLangHint.textContent = `已连接：${peerProfile.name}（双方均已配置独立 API Key）`;
+    } else {
+      targetLangHint.textContent = `已连接：${peerProfile.name}（请任意一方在右上角填入 API Key）`;
+    }
   } else {
     targetLangSelect.value = settings.soloTargetLang;
     targetLangSelect.disabled = false;
@@ -871,31 +976,45 @@ function init(): void {
     chatInput.value = '';
     sendChatBtn.disabled = true;
 
+    const hasLocalKey = Boolean(settings.apiKey.trim());
+    const canRelayTextViaPeer = Boolean(!hasLocalKey && room.isPeerConnected && peerProfile?.hasApiKey);
+
     const baseEntry: Omit<TranscriptEntry, 'speaker'> = {
       id: entryId,
       speakerName: settings.displayName,
       sourceLang: settings.myLang,
       targetLang,
       originalText: text,
-      translatedText: settings.apiKey.trim() ? '翻译中...' : text,
-      isFinal: false,
+      translatedText: hasLocalKey || canRelayTextViaPeer ? '翻译中...' : text,
+      isFinal: !(hasLocalKey || canRelayTextViaPeer),
       timestamp: Date.now(),
       mode: 'text',
     };
 
     upsertTranscriptDom({ ...baseEntry, speaker: 'self' });
+
+    if (canRelayTextViaPeer) {
+      room.send({ type: 'relay-text-request', entry: baseEntry });
+      sendChatBtn.disabled = false;
+      chatInput.focus();
+      return;
+    }
+
     room.send({ type: 'transcript-upsert', entry: baseEntry });
 
+    if (!hasLocalKey) {
+      sendChatBtn.disabled = false;
+      chatInput.focus();
+      return;
+    }
+
     try {
-      let translated = text;
-      if (settings.apiKey.trim()) {
-        translated = await translateTextMessage({
-          apiKey: settings.apiKey,
-          text,
-          sourceLang: settings.myLang,
-          targetLang,
-        });
-      }
+      const translated = await translateTextMessage({
+        apiKey: settings.apiKey,
+        text,
+        sourceLang: settings.myLang,
+        targetLang,
+      });
       const finalEntry: Omit<TranscriptEntry, 'speaker'> = {
         ...baseEntry,
         translatedText: translated,
@@ -965,6 +1084,9 @@ function init(): void {
     if (micActive && !relayModeActive && settings.apiKey) {
       void restartLocalTranslatorTarget();
     }
+    if (peerProfile && !peerProfile.hasApiKey && settings.apiKey && peerProfile.micActive) {
+      void ensurePeerRelayTranslator(true);
+    }
   });
 
   displayNameInput.addEventListener('input', () => {
@@ -981,8 +1103,6 @@ function init(): void {
 
   if (urlRoom.length >= 2) {
     room.join(urlRoom);
-  } else if (!settings.apiKey.trim()) {
-    openSettingsModal();
   }
 }
 
