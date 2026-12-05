@@ -7,13 +7,17 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --import tsx --test tests/properties.test.ts",
+    "bench": "node --import tsx tests/bench.ts"
   },
   "dependencies": {
     "@google/genai": "^2.29.1",
     "peerjs": "^1.5.5"
   },
   "devDependencies": {
+    "fast-check": "^4.3.0",
+    "tsx": "^4.19.3",
     "typescript": "^5.7.3",
     "vite": "^6.2.0"
   }
