@@ -98,6 +98,15 @@ export class BilingualPeerRoom {
       this.attachConnection(incoming);
     });
 
+    peer.on('disconnected', () => {
+      if (this.destroyed || this.peer !== peer) return;
+      try {
+        peer.reconnect();
+      } catch {
+        // Ignore reconnect error
+      }
+    });
+
     peer.on('error', (err: Error & { type?: string }) => {
       if (this.destroyed || this.peer !== peer) return;
 
@@ -124,6 +133,15 @@ export class BilingualPeerRoom {
       this.callbacks.onStateChange('connecting', 'guest', `已找到房主，正在建立 1v1 加密直连...`);
       const outgoing = peer.connect(hostPeerId, { reliable: true });
       this.attachConnection(outgoing);
+    });
+
+    peer.on('disconnected', () => {
+      if (this.destroyed || this.peer !== peer) return;
+      try {
+        peer.reconnect();
+      } catch {
+        // Ignore reconnect error
+      }
     });
 
     peer.on('error', (err: Error & { type?: string }) => {

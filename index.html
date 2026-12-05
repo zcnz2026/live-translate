@@ -73,7 +73,12 @@
           </div>
 
           <div class="field-inline" id="target-lang-group">
-            <label for="target-lang-select" id="target-lang-label">目标翻译语言</label>
+            <div class="label-with-action">
+              <label for="target-lang-select" id="target-lang-label">目标翻译语言</label>
+              <button type="button" id="swap-lang-btn" class="btn-inline-swap">
+                互换方向
+              </button>
+            </div>
             <select id="target-lang-select" name="targetLang"></select>
             <span id="target-lang-hint" class="field-hint">双人连上后将自动同步为对方语言</span>
           </div>
@@ -131,8 +136,13 @@
             </div>
 
             <div class="check-inline">
+              <input type="checkbox" id="headphone-mode-toggle" name="headphoneMode" />
+              <label for="headphone-mode-toggle">已戴耳机（允许边听边说）</label>
+            </div>
+
+            <div class="check-inline">
               <input type="checkbox" id="monitor-self-toggle" name="monitorOwnTranslation" />
-              <label for="monitor-self-toggle">本地试听我的译音</label>
+              <label for="monitor-self-toggle">双人时也试听我的译音</label>
             </div>
 
             <button type="button" id="clear-transcript-btn" class="btn-ghost">

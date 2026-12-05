@@ -94,6 +94,7 @@ export interface UserSettings {
   soloTargetLang: string;
   model: LiveTranslateModelId;
   playTranslatedAudio: boolean;
+  headphoneMode: boolean;
   monitorOwnTranslation: boolean;
   echoTargetLanguage: boolean;
 }

@@ -39,6 +39,7 @@ function loadSettings(): UserSettings {
     soloTargetLang: defaultMyLang === 'en' ? 'zh' : 'en',
     model: 'gemini-4-live-translate',
     playTranslatedAudio: true,
+    headphoneMode: false,
     monitorOwnTranslation: false,
     echoTargetLanguage: false,
   };
@@ -80,6 +81,20 @@ function formatTime(ts: number): string {
   });
 }
 
+function speakTextFallback(text: string, langCode: string, onDurationEstimate?: (ms: number) => void): void {
+  if (!('speechSynthesis' in window) || !text.trim()) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = langCode === 'zh' ? 'zh-CN' : langCode;
+    const estMs = Math.min(8000, Math.max(1200, text.length * 180));
+    onDurationEstimate?.(estMs);
+    window.speechSynthesis.speak(utter);
+  } catch {
+    // Ignore speechSynthesis errors
+  }
+}
+
 // Safari / pre-Chrome-134 fallback for <dialog closedby="any">
 function installDialogLightDismissFallback(dialog: HTMLDialogElement): void {
   if (!('closedBy' in HTMLDialogElement.prototype)) {
@@ -116,6 +131,7 @@ let roomRole: 'host' | 'guest' | null = null;
 let peerProfile: PeerProfile | null = null;
 let micActive = false;
 let relayModeActive = false;
+const processedReverseTurns = new Set<string>();
 
 const transcripts = new Map<string, TranscriptEntry>();
 
@@ -130,6 +146,7 @@ const roomCodeInput = document.getElementById('room-code-input') as HTMLInputEle
 const randomRoomBtn = document.getElementById('random-room-btn') as HTMLButtonElement;
 const myLangSelect = document.getElementById('my-lang-select') as HTMLSelectElement;
 const targetLangSelect = document.getElementById('target-lang-select') as HTMLSelectElement;
+const swapLangBtn = document.getElementById('swap-lang-btn') as HTMLButtonElement;
 const targetLangLabel = document.getElementById('target-lang-label') as HTMLLabelElement;
 const targetLangHint = document.getElementById('target-lang-hint') as HTMLSpanElement;
 const joinRoomBtn = document.getElementById('join-room-btn') as HTMLButtonElement;
@@ -144,6 +161,7 @@ const toggleMicBtn = document.getElementById('toggle-mic-btn') as HTMLButtonElem
 const micBtnLabel = document.getElementById('mic-btn-label') as HTMLSpanElement;
 const micMeterFill = document.getElementById('mic-meter-fill') as HTMLSpanElement;
 const playPeerAudioToggle = document.getElementById('play-peer-audio-toggle') as HTMLInputElement;
+const headphoneModeToggle = document.getElementById('headphone-mode-toggle') as HTMLInputElement;
 const monitorSelfToggle = document.getElementById('monitor-self-toggle') as HTMLInputElement;
 const clearTranscriptBtn = document.getElementById('clear-transcript-btn') as HTMLButtonElement;
 
@@ -190,6 +208,15 @@ function showError(msg: string | null): void {
   }
   errorBannerEl.textContent = msg;
   errorBannerEl.hidden = false;
+}
+
+function playAudioChunkWithEchoGuard(pcm24kBase64: string): void {
+  if (!settings.playTranslatedAudio) return;
+  const remainingMs = audioPlayer.enqueuePcm24kBase64(pcm24kBase64);
+  if (!settings.headphoneMode && remainingMs > 0) {
+    // Half-duplex echo guard: suppress mic pickup while speaker plays + 320ms room reverb tail
+    micStreamer.duckForMs(remainingMs + 320);
+  }
 }
 
 function upsertTranscriptDom(entry: TranscriptEntry): void {
@@ -241,18 +268,106 @@ function upsertTranscriptDom(entry: TranscriptEntry): void {
   }
 }
 
+async function handleSmartTranscriptRepair(
+  partial: Omit<TranscriptEntry, 'speaker'>,
+  detectedInputLang: string | undefined,
+  speaker: 'self' | 'peer',
+): Promise<void> {
+  if (!partial.isFinal || !settings.apiKey.trim() || processedReverseTurns.has(partial.id)) {
+    return;
+  }
+
+  const orig = partial.originalText.trim();
+  const trans = partial.translatedText.trim();
+  if (!orig) return;
+
+  // Case A: User spoke in the TARGET language (e.g. spoke English while direction was 中文 -> English).
+  // Because echoTargetLanguage is false, Live Translate leaves translatedText empty.
+  // Automatically translate back into sourceLang so face-to-face / solo testing works bidirectionally!
+  if (!trans && detectedInputLang && detectedInputLang === partial.targetLang && partial.sourceLang !== partial.targetLang) {
+    processedReverseTurns.add(partial.id);
+    try {
+      const reverseTranslated = await translateTextMessage({
+        apiKey: settings.apiKey,
+        text: orig,
+        sourceLang: partial.targetLang,
+        targetLang: partial.sourceLang,
+      });
+      const repaired: Omit<TranscriptEntry, 'speaker'> = {
+        ...partial,
+        sourceLang: partial.targetLang,
+        targetLang: partial.sourceLang,
+        translatedText: reverseTranslated,
+        isFinal: true,
+      };
+      upsertTranscriptDom({ ...repaired, speaker });
+      room.send({ type: 'transcript-upsert', entry: repaired });
+
+      if (!room.isPeerConnected && settings.playTranslatedAudio) {
+        speakTextFallback(reverseTranslated, repaired.targetLang, (estMs) => {
+          if (!settings.headphoneMode) {
+            micStreamer.duckForMs(estMs);
+          }
+        });
+      }
+    } catch {
+      // Keep original text if fallback fails
+    }
+    return;
+  }
+
+  // Case B: Sidecar inputTranscription guessed an unrelated language script (e.g. 'vi' or 'ja')
+  // even though translation audio/text succeeded in targetLang -> repair originalText into sourceLang.
+  if (
+    trans &&
+    detectedInputLang &&
+    detectedInputLang !== partial.sourceLang &&
+    detectedInputLang !== partial.targetLang
+  ) {
+    processedReverseTurns.add(partial.id);
+    try {
+      const repairedOrig = await translateTextMessage({
+        apiKey: settings.apiKey,
+        text: trans,
+        sourceLang: partial.targetLang,
+        targetLang: partial.sourceLang,
+      });
+      const repaired: Omit<TranscriptEntry, 'speaker'> = {
+        ...partial,
+        originalText: repairedOrig,
+        isFinal: true,
+      };
+      upsertTranscriptDom({ ...repaired, speaker });
+      room.send({ type: 'transcript-upsert', entry: repaired });
+    } catch {
+      // Ignore repair error
+    }
+  }
+}
+
 // Local outbound Gemini Live Translator (translates my mic -> target language)
 const localTranslator = new GeminiLiveTranslator({
-  onTranscriptUpdate: (partial) => {
+  onTranscriptUpdate: (partial, detectedInputLang) => {
+    // Drop unvoiced unrelated-language noise blips
+    if (
+      partial.isFinal &&
+      !partial.translatedText.trim() &&
+      detectedInputLang &&
+      detectedInputLang !== partial.sourceLang &&
+      detectedInputLang !== partial.targetLang
+    ) {
+      return;
+    }
+
     upsertTranscriptDom({ ...partial, speaker: 'self' });
     room.send({ type: 'transcript-upsert', entry: partial });
+    void handleSmartTranscriptRepair(partial, detectedInputLang, 'self');
   },
   onTranslatedAudio: (pcm24kBase64, turnId) => {
     room.send({ type: 'translated-audio', pcm24kBase64, turnId });
-    // Play locally if user enabled self-monitoring OR if testing solo with no peer connected
     const shouldPlayLocally = settings.monitorOwnTranslation || !room.isPeerConnected;
-    if (shouldPlayLocally && settings.playTranslatedAudio) {
-      audioPlayer.enqueuePcm24kBase64(pcm24kBase64);
+    if (shouldPlayLocally) {
+      playAudioChunkWithEchoGuard(pcm24kBase64);
     }
   },
   onInterrupted: () => {
@@ -264,6 +379,8 @@ const localTranslator = new GeminiLiveTranslator({
   onStatusChange: (status, detail) => {
     if (status === 'connecting') {
       engineStatusEl.textContent = `正在连接 ${settings.model}...`;
+    } else if (status === 'reconnecting') {
+      engineStatusEl.textContent = detail || `正在自动重连 ${settings.model}...`;
     } else if (status === 'ready') {
       engineStatusEl.textContent = `实时同传中 (${settings.model}) · ${getLangName(settings.myLang)} -> ${getLangName(currentEffectiveTargetLang())}`;
     } else if (status === 'error') {
@@ -278,15 +395,23 @@ const localTranslator = new GeminiLiveTranslator({
 
 // Relay translator: when peer has NO API key, our API key translates peer's raw 16kHz mic stream!
 const peerRelayTranslator = new GeminiLiveTranslator({
-  onTranscriptUpdate: (partial) => {
+  onTranscriptUpdate: (partial, detectedInputLang) => {
+    if (
+      partial.isFinal &&
+      !partial.translatedText.trim() &&
+      detectedInputLang &&
+      detectedInputLang !== partial.sourceLang &&
+      detectedInputLang !== partial.targetLang
+    ) {
+      return;
+    }
+
     upsertTranscriptDom({ ...partial, speaker: 'peer' });
-    // Mirror bilingual transcript back to peer's screen too
     room.send({ type: 'transcript-upsert', entry: partial });
+    void handleSmartTranscriptRepair(partial, detectedInputLang, 'peer');
   },
   onTranslatedAudio: (pcm24kBase64) => {
-    if (settings.playTranslatedAudio) {
-      audioPlayer.enqueuePcm24kBase64(pcm24kBase64);
-    }
+    playAudioChunkWithEchoGuard(pcm24kBase64);
   },
   onInterrupted: () => {
     audioPlayer.interrupt();
@@ -325,8 +450,7 @@ const room = new BilingualPeerRoom(buildLocalProfile(), {
 
     if (!profile) {
       void peerRelayTranslator.disconnect();
-    } else if (prevLang && prevLang !== profile.lang && micActive && localTranslator.isConnected) {
-      // Peer switched their language mid-call -> seamlessly retarget our live translator
+    } else if (prevLang && prevLang !== profile.lang && micActive && !relayModeActive) {
       void restartLocalTranslatorTarget();
     }
 
@@ -334,7 +458,6 @@ const room = new BilingualPeerRoom(buildLocalProfile(), {
   },
   onPacket: (packet: RoomPacket) => {
     if (packet.type === 'transcript-upsert') {
-      // If we echoed a relay transcript back, peer receives it as 'self' if speakerName matches peer's own name
       const isMyOwnRelayedSpeech =
         relayModeActive && packet.entry.speakerName === settings.displayName;
       upsertTranscriptDom({
@@ -342,15 +465,13 @@ const room = new BilingualPeerRoom(buildLocalProfile(), {
         speaker: isMyOwnRelayedSpeech ? 'self' : 'peer',
       });
     } else if (packet.type === 'translated-audio') {
-      if (settings.playTranslatedAudio) {
-        audioPlayer.enqueuePcm24kBase64(packet.pcm24kBase64);
-      }
+      playAudioChunkWithEchoGuard(packet.pcm24kBase64);
     } else if (packet.type === 'audio-interrupted') {
       audioPlayer.interrupt();
     } else if (packet.type === 'raw-mic-pcm') {
       if (settings.apiKey.trim()) {
         void ensurePeerRelayTranslator().then(() => {
-          peerRelayTranslator.sendAudioChunk(packet.pcm16kBase64);
+          peerRelayTranslator.sendAudioChunk(packet.pcm16kBase64, true);
         });
       }
     } else if (packet.type === 'raw-mic-end') {
@@ -382,13 +503,15 @@ function syncRoomUi(statusDetail?: string): void {
   if (peerProfile) {
     targetLangSelect.value = peerProfile.lang;
     targetLangSelect.disabled = true;
+    swapLangBtn.hidden = true;
     targetLangLabel.textContent = '对方语言（已自动同步）';
     targetLangHint.textContent = `已连接：${peerProfile.name}（${peerProfile.hasApiKey ? '已配密钥' : '共享我方密钥'}）`;
   } else {
     targetLangSelect.value = settings.soloTargetLang;
     targetLangSelect.disabled = false;
+    swapLangBtn.hidden = false;
     targetLangLabel.textContent = '目标翻译语言';
-    targetLangHint.textContent = '双人连上后将自动同步为对方语言';
+    targetLangHint.textContent = '单机支持中英双向识别；双人连上后自动同步为对方语言';
   }
 
   if (roomState === 'connected' && peerProfile) {
@@ -436,14 +559,16 @@ async function startMicrophone(): Promise<void> {
       engineStatusEl.textContent = `通过同伴密钥实时同传中 · ${getLangName(settings.myLang)} -> ${getLangName(currentEffectiveTargetLang())}`;
     }
 
-    await micStreamer.start((pcm16kBase64, rms) => {
+    await micStreamer.start((pcm16kBase64, rms, isSpeech) => {
       const level = Math.min(1, Math.max(0.04, rms * 6.5));
       micMeterFill.style.transform = `scaleX(${level.toFixed(3)})`;
 
       if (relayModeActive) {
-        room.send({ type: 'raw-mic-pcm', pcm16kBase64 });
+        if (isSpeech) {
+          room.send({ type: 'raw-mic-pcm', pcm16kBase64 });
+        }
       } else {
-        localTranslator.sendAudioChunk(pcm16kBase64);
+        localTranslator.sendAudioChunk(pcm16kBase64, isSpeech);
       }
     });
 
@@ -510,6 +635,7 @@ function init(): void {
   installDialogLightDismissFallback(settingsDialog);
 
   playPeerAudioToggle.checked = settings.playTranslatedAudio;
+  headphoneModeToggle.checked = settings.headphoneMode;
   monitorSelfToggle.checked = settings.monitorOwnTranslation;
 
   // Check URL hash for #room=xxxx
@@ -519,7 +645,6 @@ function init(): void {
 
   syncRoomUi();
 
-  // Room Code validation per modern-web-guidance forms timing matrix
   roomCodeInput.addEventListener('input', () => {
     roomCodeInput.setCustomValidity('');
     roomCodeInput.removeAttribute('aria-invalid');
@@ -576,6 +701,21 @@ function init(): void {
     }
   });
 
+  swapLangBtn.addEventListener('click', () => {
+    if (peerProfile) return;
+    const prevMy = settings.myLang;
+    settings.myLang = settings.soloTargetLang;
+    settings.soloTargetLang = prevMy;
+    myLangSelect.value = settings.myLang;
+    targetLangSelect.value = settings.soloTargetLang;
+    saveSettings(settings);
+    localTranslator.updateSpeakerMeta(settings.displayName, settings.myLang);
+    syncRoomUi();
+    if (micActive && !relayModeActive) {
+      void restartLocalTranslatorTarget();
+    }
+  });
+
   myLangSelect.addEventListener('change', () => {
     settings.myLang = myLangSelect.value;
     if (!peerProfile && settings.soloTargetLang === settings.myLang) {
@@ -594,7 +734,13 @@ function init(): void {
   targetLangSelect.addEventListener('change', () => {
     if (peerProfile) return;
     settings.soloTargetLang = targetLangSelect.value;
+    if (settings.soloTargetLang === settings.myLang) {
+      settings.myLang = settings.soloTargetLang === 'en' ? 'zh' : 'en';
+      myLangSelect.value = settings.myLang;
+      localTranslator.updateSpeakerMeta(settings.displayName, settings.myLang);
+    }
     saveSettings(settings);
+    syncRoomUi();
     if (micActive && !relayModeActive) {
       void restartLocalTranslatorTarget();
     }
@@ -611,6 +757,11 @@ function init(): void {
   playPeerAudioToggle.addEventListener('change', () => {
     settings.playTranslatedAudio = playPeerAudioToggle.checked;
     audioPlayer.setMuted(!settings.playTranslatedAudio);
+    saveSettings(settings);
+  });
+
+  headphoneModeToggle.addEventListener('change', () => {
+    settings.headphoneMode = headphoneModeToggle.checked;
     saveSettings(settings);
   });
 
@@ -658,7 +809,6 @@ function init(): void {
     URL.revokeObjectURL(url);
   });
 
-  // IME-safe Enter handling & text translation via Gemini 4 Hydrogen
   chatInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.isComposing) {
       e.stopPropagation();
@@ -723,7 +873,6 @@ function init(): void {
     }
   });
 
-  // Settings Modal controls
   openSettingsBtn.addEventListener('click', () => {
     openSettingsModal();
   });
@@ -777,7 +926,6 @@ function init(): void {
     displayNameInput.removeAttribute('aria-invalid');
   });
 
-  // Always reset dialog.returnValue on close per modern-web-guidance
   settingsDialog.addEventListener('close', () => {
     settingsDialog.returnValue = '';
     apiKeyInput.type = 'password';
@@ -785,11 +933,9 @@ function init(): void {
     toggleApiKeyBtn.textContent = '显示密钥';
   });
 
-  // Auto-join room if invite link contains #room=xxxx
   if (urlRoom.length >= 2) {
     room.join(urlRoom);
   } else if (!settings.apiKey.trim()) {
-    // First visit without invite link: open settings modal gently so user knows where to paste API Key
     openSettingsModal();
   }
 }
