@@ -106,7 +106,7 @@ export function makeComfortSilenceBase64(): string {
  * Checks whether a 16-bit little-endian PCM chunk contains audible speech
  * rather than Gemini Live Translate's continuous 250ms silent padding frames.
  */
-export function isVoicedPcm16Base64(base64: string, maxAbsThreshold = 96): boolean {
+export function isVoicedPcm16Base64(base64: string, maxAbsThreshold = 14): boolean {
   const bytes = base64ToBytes(base64);
   const sampleCount = Math.floor(bytes.byteLength / 2);
   if (sampleCount === 0) return false;
@@ -120,9 +120,9 @@ export function isVoicedPcm16Base64(base64: string, maxAbsThreshold = 96): boole
   return false;
 }
 
-const VAD_RMS_START = 0.0085; // Speech onset threshold
-const VAD_HANGOVER_FRAMES = 12; // 1.2s smooth speech tail after voice drops
-const PREROLL_MAX_FRAMES = 4; // 400ms pre-roll so initial consonants are never clipped
+const VAD_RMS_START = 0.003; // Gentle onset threshold so soft speech is never gated
+const VAD_HANGOVER_FRAMES = 20; // 2.0s smooth speech tail across mid-sentence pauses
+const PREROLL_MAX_FRAMES = 5; // 500ms pre-roll so initial consonants are never clipped
 
 export class MicPcmStreamer {
   private stream: MediaStream | null = null;
@@ -337,12 +337,26 @@ export class Pcm24kPlayer {
 
     const now = ctx.currentTime;
     // Prevent runaway multi-second queue lag if network delivers a stale burst
-    if (this.nextStartTime - now > 4.0) {
+    if (this.nextStartTime - now > 5.0) {
       this.interrupt();
     }
 
-    if (this.nextStartTime < now + 0.015) {
-      this.nextStartTime = now + 0.025;
+    let needsFadeIn = false;
+    if (this.nextStartTime <= now) {
+      // Starting a new spoken phrase from idle (or recovering from network jitter):
+      // Buffer 180ms on phrase start so 250ms WebSocket chunks play back-to-back without underrun gaps.
+      const cushion = this.activeSources.size === 0 ? 0.18 : 0.09;
+      this.nextStartTime = now + cushion;
+      needsFadeIn = true;
+    }
+
+    if (needsFadeIn && sampleCount > 64) {
+      // 2.5ms cosine fade-in prevents boundary clicks when starting from idle/underrun
+      const fadeSamples = Math.min(60, sampleCount);
+      for (let i = 0; i < fadeSamples; i++) {
+        const gain = 0.5 * (1 - Math.cos((Math.PI * i) / fadeSamples));
+        channelData[i] *= gain;
+      }
     }
 
     const source = ctx.createBufferSource();

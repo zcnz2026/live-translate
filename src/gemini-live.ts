@@ -415,7 +415,7 @@ export class GeminiLiveTranslator {
         if (part.inlineData?.data && part.inlineData.mimeType?.startsWith('audio/pcm')) {
           const voiced = isVoicedPcm16Base64(part.inlineData.data);
           if (voiced) {
-            this.voicedAudioTailFrames = 1; // Keep 1 trailing frame for natural decay
+            this.voicedAudioTailFrames = 4; // Keep 1.0s (4 x 250ms) across natural comma pauses
             const entry = this.ensureActiveTurn();
             this.callbacks.onTranslatedAudio(part.inlineData.data, entry.id);
           } else if (this.voicedAudioTailFrames > 0) {

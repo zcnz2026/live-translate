@@ -24,22 +24,36 @@ function generateRoomCode(): string {
   return out;
 }
 
+function migrateLangCode(code: string | undefined, fallback: string): string {
+  if (!code) return fallback;
+  if (code === 'zh') return 'zh-Hans';
+  if (code === 'pt') return 'pt-BR';
+  const exists = SUPPORTED_LANGUAGES.some((item) => item.code === code);
+  return exists ? code : fallback;
+}
+
 function detectDefaultLang(): string {
-  const nav = (navigator.language || 'zh').toLowerCase();
-  const matched = SUPPORTED_LANGUAGES.find((item) => nav.startsWith(item.code));
-  return matched ? matched.code : 'zh';
+  const nav = (navigator.language || 'zh-Hans').toLowerCase();
+  if (nav.startsWith('zh-tw') || nav.startsWith('zh-hk') || nav.startsWith('zh-hant')) {
+    return 'zh-Hant';
+  }
+  if (nav.startsWith('zh')) {
+    return 'zh-Hans';
+  }
+  const matched = SUPPORTED_LANGUAGES.find((item) => nav.startsWith(item.code.toLowerCase()));
+  return matched ? matched.code : 'zh-Hans';
 }
 
 function loadSettings(): UserSettings {
   const defaultMyLang = detectDefaultLang();
   const fallback: UserSettings = {
     apiKey: '',
-    displayName: defaultMyLang === 'zh' ? '说话人 A' : 'Speaker A',
+    displayName: defaultMyLang.startsWith('zh') ? '说话人 A' : 'Speaker A',
     myLang: defaultMyLang,
-    soloTargetLang: defaultMyLang === 'en' ? 'zh' : 'en',
+    soloTargetLang: defaultMyLang === 'en' ? 'zh-Hans' : 'en',
     model: 'gemini-4-live-translate',
     playTranslatedAudio: true,
-    headphoneMode: false,
+    speakerEchoGuard: false,
     monitorOwnTranslation: false,
     echoTargetLanguage: false,
   };
@@ -48,9 +62,13 @@ function loadSettings(): UserSettings {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<UserSettings>;
+    const myLang = migrateLangCode(parsed.myLang, fallback.myLang);
+    const soloTargetLang = migrateLangCode(parsed.soloTargetLang, fallback.soloTargetLang);
     return {
       ...fallback,
       ...parsed,
+      myLang,
+      soloTargetLang: soloTargetLang === myLang ? (myLang === 'en' ? 'zh-Hans' : 'en') : soloTargetLang,
       model:
         parsed.model === 'gemini-3.5-live-translate-preview'
           ? 'gemini-3.5-live-translate-preview'
@@ -81,12 +99,20 @@ function formatTime(ts: number): string {
   });
 }
 
+function langBasePrefix(code: string): string {
+  const lower = code.toLowerCase();
+  if (lower.startsWith('cmn') || lower.startsWith('yue') || lower.startsWith('zh')) {
+    return 'zh';
+  }
+  return lower.split('-')[0];
+}
+
 function speakTextFallback(text: string, langCode: string, onDurationEstimate?: (ms: number) => void): void {
   if (!('speechSynthesis' in window) || !text.trim()) return;
   try {
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = langCode === 'zh' ? 'zh-CN' : langCode;
+    utter.lang = langCode === 'zh-Hans' ? 'zh-CN' : langCode === 'zh-Hant' ? 'zh-TW' : langCode;
     const estMs = Math.min(8000, Math.max(1200, text.length * 180));
     onDurationEstimate?.(estMs);
     window.speechSynthesis.speak(utter);
@@ -161,7 +187,7 @@ const toggleMicBtn = document.getElementById('toggle-mic-btn') as HTMLButtonElem
 const micBtnLabel = document.getElementById('mic-btn-label') as HTMLSpanElement;
 const micMeterFill = document.getElementById('mic-meter-fill') as HTMLSpanElement;
 const playPeerAudioToggle = document.getElementById('play-peer-audio-toggle') as HTMLInputElement;
-const headphoneModeToggle = document.getElementById('headphone-mode-toggle') as HTMLInputElement;
+const echoGuardToggle = document.getElementById('echo-guard-toggle') as HTMLInputElement;
 const monitorSelfToggle = document.getElementById('monitor-self-toggle') as HTMLInputElement;
 const clearTranscriptBtn = document.getElementById('clear-transcript-btn') as HTMLButtonElement;
 
@@ -213,9 +239,9 @@ function showError(msg: string | null): void {
 function playAudioChunkWithEchoGuard(pcm24kBase64: string): void {
   if (!settings.playTranslatedAudio) return;
   const remainingMs = audioPlayer.enqueuePcm24kBase64(pcm24kBase64);
-  if (!settings.headphoneMode && remainingMs > 0) {
-    // Half-duplex echo guard: suppress mic pickup while speaker plays + 320ms room reverb tail
-    micStreamer.duckForMs(remainingMs + 320);
+  if (settings.speakerEchoGuard && remainingMs > 0) {
+    // Optional half-duplex echo guard when using loud external speakers without AEC
+    micStreamer.duckForMs(remainingMs + 260);
   }
 }
 
@@ -281,10 +307,13 @@ async function handleSmartTranscriptRepair(
   const trans = partial.translatedText.trim();
   if (!orig) return;
 
+  const srcBase = langBasePrefix(partial.sourceLang);
+  const tgtBase = langBasePrefix(partial.targetLang);
+
   // Case A: User spoke in the TARGET language (e.g. spoke English while direction was 中文 -> English).
   // Because echoTargetLanguage is false, Live Translate leaves translatedText empty.
   // Automatically translate back into sourceLang so face-to-face / solo testing works bidirectionally!
-  if (!trans && detectedInputLang && detectedInputLang === partial.targetLang && partial.sourceLang !== partial.targetLang) {
+  if (!trans && detectedInputLang && detectedInputLang === tgtBase && srcBase !== tgtBase) {
     processedReverseTurns.add(partial.id);
     try {
       const reverseTranslated = await translateTextMessage({
@@ -305,7 +334,7 @@ async function handleSmartTranscriptRepair(
 
       if (!room.isPeerConnected && settings.playTranslatedAudio) {
         speakTextFallback(reverseTranslated, repaired.targetLang, (estMs) => {
-          if (!settings.headphoneMode) {
+          if (settings.speakerEchoGuard) {
             micStreamer.duckForMs(estMs);
           }
         });
@@ -321,8 +350,8 @@ async function handleSmartTranscriptRepair(
   if (
     trans &&
     detectedInputLang &&
-    detectedInputLang !== partial.sourceLang &&
-    detectedInputLang !== partial.targetLang
+    detectedInputLang !== srcBase &&
+    detectedInputLang !== tgtBase
   ) {
     processedReverseTurns.add(partial.id);
     try {
@@ -353,8 +382,8 @@ const localTranslator = new GeminiLiveTranslator({
       partial.isFinal &&
       !partial.translatedText.trim() &&
       detectedInputLang &&
-      detectedInputLang !== partial.sourceLang &&
-      detectedInputLang !== partial.targetLang
+      detectedInputLang !== langBasePrefix(partial.sourceLang) &&
+      detectedInputLang !== langBasePrefix(partial.targetLang)
     ) {
       return;
     }
@@ -400,8 +429,8 @@ const peerRelayTranslator = new GeminiLiveTranslator({
       partial.isFinal &&
       !partial.translatedText.trim() &&
       detectedInputLang &&
-      detectedInputLang !== partial.sourceLang &&
-      detectedInputLang !== partial.targetLang
+      detectedInputLang !== langBasePrefix(partial.sourceLang) &&
+      detectedInputLang !== langBasePrefix(partial.targetLang)
     ) {
       return;
     }
@@ -616,14 +645,31 @@ function openSettingsModal(): void {
 }
 
 function populateLanguageSelects(): void {
+  const popularList = SUPPORTED_LANGUAGES.filter((l) => l.popular);
+  const otherList = SUPPORTED_LANGUAGES.filter((l) => !l.popular);
+
   for (const selectEl of [myLangSelect, targetLangSelect]) {
     selectEl.innerHTML = '';
-    for (const lang of SUPPORTED_LANGUAGES) {
+
+    const popGroup = document.createElement('optgroup');
+    popGroup.label = '常用语言（含克罗地亚语）';
+    for (const lang of popularList) {
       const opt = document.createElement('option');
       opt.value = lang.code;
       opt.textContent = lang.label;
-      selectEl.appendChild(opt);
+      popGroup.appendChild(opt);
     }
+
+    const allGroup = document.createElement('optgroup');
+    allGroup.label = `更多支持语言（共 ${SUPPORTED_LANGUAGES.length} 种）`;
+    for (const lang of otherList) {
+      const opt = document.createElement('option');
+      opt.value = lang.code;
+      opt.textContent = lang.label;
+      allGroup.appendChild(opt);
+    }
+
+    selectEl.append(popGroup, allGroup);
   }
   myLangSelect.value = settings.myLang;
   targetLangSelect.value = settings.soloTargetLang;
@@ -635,7 +681,7 @@ function init(): void {
   installDialogLightDismissFallback(settingsDialog);
 
   playPeerAudioToggle.checked = settings.playTranslatedAudio;
-  headphoneModeToggle.checked = settings.headphoneMode;
+  echoGuardToggle.checked = settings.speakerEchoGuard;
   monitorSelfToggle.checked = settings.monitorOwnTranslation;
 
   // Check URL hash for #room=xxxx
@@ -719,7 +765,7 @@ function init(): void {
   myLangSelect.addEventListener('change', () => {
     settings.myLang = myLangSelect.value;
     if (!peerProfile && settings.soloTargetLang === settings.myLang) {
-      settings.soloTargetLang = settings.myLang === 'en' ? 'zh' : 'en';
+      settings.soloTargetLang = settings.myLang === 'en' ? 'zh-Hans' : 'en';
       targetLangSelect.value = settings.soloTargetLang;
     }
     saveSettings(settings);
@@ -735,7 +781,7 @@ function init(): void {
     if (peerProfile) return;
     settings.soloTargetLang = targetLangSelect.value;
     if (settings.soloTargetLang === settings.myLang) {
-      settings.myLang = settings.soloTargetLang === 'en' ? 'zh' : 'en';
+      settings.myLang = settings.soloTargetLang === 'en' ? 'zh-Hans' : 'en';
       myLangSelect.value = settings.myLang;
       localTranslator.updateSpeakerMeta(settings.displayName, settings.myLang);
     }
@@ -760,8 +806,8 @@ function init(): void {
     saveSettings(settings);
   });
 
-  headphoneModeToggle.addEventListener('change', () => {
-    settings.headphoneMode = headphoneModeToggle.checked;
+  echoGuardToggle.addEventListener('change', () => {
+    settings.speakerEchoGuard = echoGuardToggle.checked;
     saveSettings(settings);
   });
 
