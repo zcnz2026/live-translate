@@ -18,19 +18,25 @@ function loadSettings(): UserSettings {
   const def = /zh-(tw|hk|hant)/.test(nav) ? 'zh-Hant' : nav.startsWith('zh') ? 'zh-Hans'
     : SUPPORTED_LANGUAGES.find((l) => nav.startsWith(l.code.toLowerCase()))?.code ?? 'zh-Hans';
   const fb: UserSettings = {
-    apiKey: '', displayName: def.startsWith('zh') ? '说话人 A' : 'Speaker A', myLang: def,
-    soloTargetLang: ensureDistinctTarget(def, 'en'), model: 'gemini-4-live-translate',
-    playTranslatedAudio: true, speakerEchoGuard: false, monitorOwnTranslation: false, echoTargetLanguage: false,
+    schemaVersion: 2, apiKey: '', displayName: def.startsWith('zh') ? '说话人 A' : 'Speaker A', myLang: def,
+    soloTargetLang: ensureDistinctTarget(def, 'en'), model: 'gemini-4-live',
+    playTranslatedAudio: true, speakerEchoGuard: true, monitorOwnTranslation: false, echoTargetLanguage: false,
   };
   try {
     const p = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null') as Partial<UserSettings> | null;
     if (!p) return fb;
     const myLang = migrateLangCode(p.myLang, fb.myLang);
-    return {
-      ...fb, ...p, myLang,
+    const isLegacySchema = p.schemaVersion !== 2;
+    const validModels: LiveTranslateModelId[] = ['gemini-4-live', 'gemini-4-live-translate', 'gemini-3.5-live-translate-preview'];
+    const model: LiveTranslateModelId = isLegacySchema ? 'gemini-4-live' : validModels.includes(p.model as LiveTranslateModelId) ? (p.model as LiveTranslateModelId) : 'gemini-4-live';
+    const migrated: UserSettings = {
+      ...fb, ...p, schemaVersion: 2, myLang,
       soloTargetLang: ensureDistinctTarget(myLang, migrateLangCode(p.soloTargetLang, fb.soloTargetLang)),
-      model: p.model === 'gemini-3.5-live-translate-preview' ? p.model : 'gemini-4-live-translate',
+      model,
+      speakerEchoGuard: isLegacySchema ? true : Boolean(p.speakerEchoGuard),
     };
+    if (isLegacySchema) { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated)); } catch { /* noop */ } }
+    return migrated;
   } catch { return fb; }
 }
 const saveSettings = () => { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch { /* noop */ } };
@@ -157,7 +163,11 @@ function makeTranslator(role: 'self' | 'peer'): GeminiLiveTranslator {
 const localTranslator = makeTranslator('self');
 const peerRelayTranslator = makeTranslator('peer');
 const connectLocal = () =>
-  localTranslator.connect({ apiKey: settings.apiKey, model: settings.model, speakerName: settings.displayName, sourceLang: settings.myLang, targetLang: effectiveTarget(), echoTargetLanguage: settings.echoTargetLanguage });
+  localTranslator.connect({
+    apiKey: settings.apiKey, model: settings.model, speakerName: settings.displayName,
+    sourceLang: settings.myLang, targetLang: effectiveTarget(),
+    echoTargetLanguage: settings.echoTargetLanguage, bidirectional: !room.isPeerConnected,
+  });
 
 function ensurePeerRelay(force = false): Promise<void> {
   if (!peerProfile || !settings.apiKey.trim()) return Promise.resolve();
@@ -197,6 +207,9 @@ const room = new BilingualPeerRoom(localProfile(), {
       if (prevLang && prevLang !== prof.lang) {
         if (micActive && !relayModeActive && settings.apiKey.trim()) void connectLocal();
         if (peerRelayTranslator.isConnected || peerRelayPromise) void ensurePeerRelay(true);
+      } else if (!prevLang && micActive && !relayModeActive && settings.apiKey.trim()) {
+        // Switched from solo bidirectional mode to 1-on-1 directional mode
+        void connectLocal();
       }
       if (!prof.hasApiKey && settings.apiKey.trim() && prof.micActive) void ensurePeerRelay();
       if (prof.hasApiKey && !settings.apiKey.trim()) showError(null);

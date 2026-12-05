@@ -1,5 +1,9 @@
 import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@google/genai';
-import { appendStreamingFragment, base64ToBytes, bytesToBase64, isVoicedPcm16, langBasePrefix, makeComfortSilenceBase64, type LiveTranslateModelId, type TranscriptEntry } from './core';
+import {
+  appendStreamingFragment, base64ToBytes, buildInterpreterInstruction, bytesToBase64,
+  isVoicedPcm16, langBasePrefix, makeComfortSilenceBase64, toAsrLocale,
+  type LiveTranslateModelId, type TranscriptEntry,
+} from './core';
 
 export interface TranslatorCallbacks {
   onTranscriptUpdate: (entry: Omit<TranscriptEntry, 'speaker'>, detectedInputLang?: string) => void;
@@ -9,7 +13,7 @@ export interface TranslatorCallbacks {
 }
 
 export interface ConnectParams {
-  apiKey: string; model: LiveTranslateModelId; speakerName: string; sourceLang: string; targetLang: string; echoTargetLanguage: boolean;
+  apiKey: string; model: LiveTranslateModelId; speakerName: string; sourceLang: string; targetLang: string; echoTargetLanguage: boolean; bidirectional?: boolean;
 }
 
 export type LiveSessionLike = Pick<Session, 'sendRealtimeInput' | 'close'>;
@@ -25,16 +29,34 @@ export type LiveConnectFn = (
 
 const defaultConnect: LiveConnectFn = async (p, handle, h) => {
   const ai = new GoogleGenAI({ apiKey: p.apiKey.trim(), vertexai: false, httpOptions: { apiVersion: 'v1beta' } });
+  const bi = Boolean(p.bidirectional && p.model === 'gemini-4-live');
+  const sysInst = buildInterpreterInstruction(p.sourceLang, p.targetLang, bi);
+  const locales = [toAsrLocale(p.sourceLang), ...(bi ? [toAsrLocale(p.targetLang)] : [])].filter((x): x is string => Boolean(x));
+
+  const config =
+    p.model === 'gemini-4-live'
+      ? {
+          responseModalities: [Modality.AUDIO],
+          thinkingConfig: { thinkingLevel: 'minimal' as never },
+          systemInstruction: sysInst,
+          inputAudioTranscription: locales.length ? { languageCodes: [...new Set(locales)] } : {},
+          outputAudioTranscription: {},
+          sessionResumption: handle ? { handle } : {},
+          contextWindowCompression: { slidingWindow: {} },
+        }
+      : {
+          responseModalities: [Modality.AUDIO],
+          systemInstruction: sysInst,
+          inputAudioTranscription: locales.length ? { languageCodes: [locales[0]] } : {},
+          outputAudioTranscription: {},
+          sessionResumption: handle ? { handle } : {},
+          translationConfig: { targetLanguageCode: p.targetLang, echoTargetLanguage: p.echoTargetLanguage },
+          contextWindowCompression: { slidingWindow: {} },
+        };
+
   return ai.live.connect({
     model: p.model,
-    config: {
-      responseModalities: [Modality.AUDIO],
-      inputAudioTranscription: {},
-      outputAudioTranscription: {},
-      sessionResumption: handle ? { handle } : {},
-      translationConfig: { targetLanguageCode: p.targetLang, echoTargetLanguage: p.echoTargetLanguage },
-      contextWindowCompression: { slidingWindow: {} },
-    },
+    config,
     callbacks: { onmessage: h.onMessage, onerror: h.onError, onclose: h.onClose },
   });
 };
@@ -219,7 +241,13 @@ export class GeminiLiveTranslator {
     if (sc.inputTranscription?.text) {
       const e = this.ensureTurn();
       const det = langBasePrefix(sc.inputTranscription.languageCode);
-      if (det) this.activeDetectedLang = det;
+      if (det) {
+        this.activeDetectedLang = det;
+        if (this.lastParams?.bidirectional && det === langBasePrefix(this.targetLang) && this.sourceLang !== this.targetLang) {
+          e.sourceLang = this.targetLang;
+          e.targetLang = this.sourceLang;
+        }
+      }
       e.originalText = appendStreamingFragment(e.originalText, sc.inputTranscription.text);
       e.interimText = '';
       dirty = true;

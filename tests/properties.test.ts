@@ -8,6 +8,7 @@ import {
   StreamingResampler,
   VadGate,
   base64ToBytes,
+  buildInterpreterInstruction,
   bytesToBase64,
   decodePcm16ToFloat32,
   ensureDistinctTarget,
@@ -17,6 +18,7 @@ import {
   quantizePcm16,
   resolvePacketSpeaker,
   sanitizeRoomCode,
+  toAsrLocale,
   type PeerProfile,
   type TranscriptEntry,
 } from '../src/core';
@@ -463,5 +465,23 @@ describe('Property Suite: Every Historical Bug & Formal Invariant', () => {
       roomB.leave();
       roomC.leave();
     })();
+  });
+
+  it('P8 [Bug: Source Language Ignored -> Thai Misdetection]: buildInterpreterInstruction & toAsrLocale lock every chosen language pair', () => {
+    const codes = SUPPORTED_LANGUAGES.map((l) => l.code);
+    fc.assert(
+      fc.property(fc.constantFrom(...codes), fc.constantFrom(...codes), fc.boolean(), (src, tgt, bi) => {
+        const inst = buildInterpreterInstruction(src, tgt, bi);
+        assert.ok(inst.includes(`(${src})`), `Instruction must explicitly lock sourceLang ${src}`);
+        assert.ok(inst.includes(`(${tgt})`), `Instruction must explicitly lock targetLang ${tgt}`);
+        assert.ok(inst.includes('NEVER answer questions'), 'Must forbid chatbot question-answering');
+
+        const loc = toAsrLocale(src);
+        if (loc !== null) {
+          assert.match(loc, /^[a-z]{2,3}(-[A-Za-z0-9]+)+$/);
+        }
+      }),
+      { numRuns: 400 },
+    );
   });
 });

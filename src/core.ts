@@ -14,7 +14,7 @@ export const SUPPORTED_LANGUAGES: LanguageOption[] = RAW_LANGS.split(';').map((r
   return { code, label, nativeName, ...(pop ? { popular: true } : {}) };
 });
 
-export type LiveTranslateModelId = 'gemini-4-live-translate' | 'gemini-3.5-live-translate-preview';
+export type LiveTranslateModelId = 'gemini-4-live' | 'gemini-4-live-translate' | 'gemini-3.5-live-translate-preview';
 
 export interface TranscriptEntry {
   id: string;
@@ -50,6 +50,7 @@ export type RoomPacket =
 export type RoomConnectionState = 'idle' | 'connecting' | 'waiting-peer' | 'connected' | 'error';
 
 export interface UserSettings {
+  schemaVersion?: number;
   apiKey: string;
   displayName: string;
   myLang: string;
@@ -92,6 +93,40 @@ export function migrateLangCode(code: string | undefined, fallback = 'zh-Hans'):
 
 export const ensureDistinctTarget = (my: string, tgt: string): string =>
   tgt === my ? (my === 'en' ? 'zh-Hans' : 'en') : tgt;
+
+const ASR_LOCALE_MAP: Record<string, string> = {
+  'zh-Hans': 'cmn-Hans-CN', 'zh-Hant': 'yue-Hant-HK', en: 'en-US', hr: 'hr-HR', ja: 'ja-JP', ko: 'ko-KR',
+  es: 'es-US', fr: 'fr-FR', de: 'de-DE', ru: 'ru-RU', it: 'it-IT', 'pt-BR': 'pt-BR', 'pt-PT': 'pt-PT',
+  vi: 'vi-VN', th: 'th-TH', ar: 'ar-EG', id: 'id-ID', hi: 'hi-IN', pl: 'pl-PL', cs: 'cs-CZ', nl: 'nl-NL',
+  tr: 'tr-TR', uk: 'uk-UA', sr: 'sr-RS', sl: 'sl-SI', sk: 'sk-SK', hu: 'hu-HU', ro: 'ro-RO', el: 'el-GR',
+  bg: 'bg-BG', sv: 'sv-SE', da: 'da-DK', fi: 'fi-FI', no: 'nb-NO', he: 'he-IL', fa: 'fa-IR', bn: 'bn-BD',
+  ms: 'ms-MY', fil: 'fil-PH', sw: 'sw-KE', af: 'af-ZA', am: 'am-ET', hy: 'hy-AM', az: 'az-AZ', be: 'be-BY',
+  my: 'my-MM', ca: 'ca-ES', et: 'et-EE', gl: 'gl-ES', ka: 'ka-GE', gu: 'gu-IN', ha: 'ha-NG', is: 'is-IS',
+  jv: 'jv-ID', kn: 'kn-IN', kk: 'kk-KZ', km: 'km-KH', lv: 'lv-LV', lt: 'lt-LT', mk: 'mk-MK', ml: 'ml-IN',
+  mr: 'mr-IN', mn: 'mn-MN', ne: 'ne-NP', pa: 'pa-IN', ta: 'ta-IN', te: 'te-IN', uz: 'uz-UZ',
+};
+
+export const toAsrLocale = (code: string): string | null => ASR_LOCALE_MAP[code] ?? null;
+
+export function buildInterpreterInstruction(sourceLang: string, targetLang: string, bidirectional: boolean): string {
+  const srcDesc = `${LANG_MAP.get(sourceLang)?.label ?? sourceLang} (${sourceLang})`;
+  const tgtDesc = `${LANG_MAP.get(targetLang)?.label ?? targetLang} (${targetLang})`;
+  if (bidirectional && sourceLang !== targetLang) {
+    return (
+      `ROLE: Strict simultaneous interpreter between ${srcDesc} and ${tgtDesc}.\n` +
+      `1. Speakers ONLY speak ${srcDesc} or ${tgtDesc}. Never misclassify speech as unrelated languages.\n` +
+      `2. When you hear ${srcDesc}, speak ONLY its natural ${tgtDesc} translation.\n` +
+      `3. When you hear ${tgtDesc}, speak ONLY its natural ${srcDesc} translation.\n` +
+      `4. NEVER answer questions, NEVER converse, NEVER explain, and stay completely silent on noise or silence.`
+    );
+  }
+  return (
+    `ROLE: Strict simultaneous interpreter from ${srcDesc} into ${tgtDesc}.\n` +
+    `1. The speaker ONLY speaks ${srcDesc}. Interpret all phonetics strictly as ${srcDesc}, never unrelated languages.\n` +
+    `2. Speak ONLY the natural, idiomatic ${tgtDesc} translation.\n` +
+    `3. NEVER answer questions, NEVER converse, NEVER explain, and stay completely silent on noise or silence.`
+  );
+}
 
 export const sanitizeRoomCode = (raw: string): string =>
   raw.trim().toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 24);

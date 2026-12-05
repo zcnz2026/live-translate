@@ -78,7 +78,7 @@
           </button>
           <div class="audio-toggles">
             <div class="check-inline"><input type="checkbox" id="play-peer-audio-toggle" name="playTranslatedAudio" checked /><label for="play-peer-audio-toggle">播放同传语音</label></div>
-            <div class="check-inline"><input type="checkbox" id="echo-guard-toggle" name="speakerEchoGuard" /><label for="echo-guard-toggle">外放防回声（未戴耳机串音时开启）</label></div>
+            <div class="check-inline"><input type="checkbox" id="echo-guard-toggle" name="speakerEchoGuard" checked /><label for="echo-guard-toggle">外放防回声（戴耳机可关）</label></div>
             <div class="check-inline"><input type="checkbox" id="monitor-self-toggle" name="monitorOwnTranslation" /><label for="monitor-self-toggle">双人时也试听我的译音</label></div>
             <button type="button" id="clear-transcript-btn" class="btn-ghost">清空字幕</button>
           </div>
@@ -114,7 +114,8 @@
         <div class="form-field">
           <label for="model-select">实时同传模型</label>
           <select id="model-select" name="model">
-            <option value="gemini-4-live-translate">gemini-4-live-translate（最新推荐，低延迟同传）</option>
+            <option value="gemini-4-live">gemini-4-live（最新旗舰同传，精准锁语种防串泰语）</option>
+            <option value="gemini-4-live-translate">gemini-4-live-translate（流式语音同传管道）</option>
             <option value="gemini-3.5-live-translate-preview">gemini-3.5-live-translate-preview（兼容备用）</option>
           </select>
         </div>
